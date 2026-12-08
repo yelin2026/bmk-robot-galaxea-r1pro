@@ -112,7 +112,8 @@ class GalaxeaR1Pro(RobotPlugin):
                     base={"footprint_fb_m": list(R1.FOOTPRINT_FB), "usd_root_z": usd_z})
 
     def s3_fk_note(self, robot) -> Optional[str]:
-        return "R1 Pro URDF (OmniGibson r1pro_original_mirror) + Wuji TCP; xrobot replays track it to 0.3 cm in Isaac"
+        return (f"R1 Pro URDF (OmniGibson r1pro_original_mirror) + the {R1.EE} TCP; xrobot replays track it to 0.3 cm "
+                "in Isaac")
 
     def s3_spec_sheet(self, ctx, robot, card) -> None:
         card.spec_sheet["footprint_m"] = list(R1.FOOTPRINT_M)     # [front, back, wide] around base_link (nav)
