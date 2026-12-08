@@ -6,6 +6,12 @@ the episodes run in plain Isaac Sim through the evaluate_sim_bmk runner `tools/r
 BmkJudgeHook), reference solution `bmk_robot_galaxea_r1pro/oracle_server.py`, acceptance `tools/r1_accept.py`
 (s7–s9 equivalent, from create_bmk tools/g1_accept.py).
 
+End effector (12-08): the R1 Pro's own right parallel gripper by default (`r1pro_gripper.py`, robot USD
+`r1pro_gripper.usda`, runner `--hand-cfg configs/r1pro_gripper.json`: fingers right_gripper_finger_joint1/2, 0 closed ..
+0.05 m open, hook open end upper), or the Wuji Hand 2.2 with `robot.hand: wuji` (`r1pro_hand.py`, `r1pro_wuji.usda`,
+`configs/r1pro_hand.json`). Plans and manifest entries carry `end_effector` and `hand_cfg`; the oracle picks the hand
+module from the plan (plans without the field: Wuji).
+
 ## Files
 | part | files |
 |---|---|

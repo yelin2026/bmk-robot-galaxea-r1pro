@@ -1,7 +1,8 @@
 # bmk-robot-galaxea-r1pro
 
 Robot plugin `galaxea_r1pro` for **create_bmk** (generative BMK pipeline, `bmkgen`): the **Galaxea R1 Pro**
-(holonomic base, 4-joint torso, 7-dof arms) with a **Wuji Hand 2.2** on the right arm. create_bmk generates tasks,
+(holonomic base, 4-joint torso, 7-dof arms) with, on the right arm, **its own parallel gripper (default)** or a
+**Wuji Hand 2.2** (`robot.hand: wuji`). create_bmk generates tasks,
 layouts and task USDs for this robot; the episodes run in plain Isaac Sim through the evaluate_sim_bmk R1 Pro runner,
 with this repo's reference-solution server as the policy.
 
@@ -12,6 +13,7 @@ This repo holds code and small data only. **No robot USD / URDF / mesh is includ
 bmk_robot_galaxea_r1pro/     the plugin package (create_bmk imports it as bmk_robot_galaxea_r1pro)
   plugin.py                  hooks: preset r1pro, s1b rig, s3 card, s5 stance geometry + plan check, s6 build, export
   r1pro.py                   robot facts: joints, TCP, footprint, init pose, controller, s3 profile
+  r1pro_gripper.py           the R1 Pro gripper: grasp type, finger targets, TCP, width limits, grasp rule (default)
   r1pro_hand.py              Wuji grasp types (power / pinch), hand joint targets, TCP per type, width limits
   r1pro_reach.py             arm + torso IK with body / ceiling clearance (s5 plan check, oracle)
   r1pro_task.py              s6: task USD per layout, manifest_r1pro.json, reference-solution plans, contract
@@ -24,7 +26,7 @@ bmk_robot_galaxea_r1pro/     the plugin package (create_bmk imports it as bmk_ro
   data/r1pro.json            robot config (joints, torso search, collision spheres, Wuji mount / TCP)
 tools/
   download_assets.sh         fetch R1 Pro + Wuji models into <assets_root>/robot/galaxea_r1pro/
-  build_r1pro_wuji.py        build robot/galaxea_r1pro/r1pro_wuji.usda (one articulation, drives, TCPs)
+  build_r1pro_wuji.py        build robot/galaxea_r1pro/r1pro_wuji.usda, or with --ee gripper r1pro_gripper.usda
   hand_load_test.py          Isaac load check of the combined USD
   hand_subtests.py           Wuji grasp sub-tests (hold / carry / slip per object, grasp type)
   r1pro_episode.sh           one episode on a sim host (oracle server + evaluate_sim_bmk runner)
@@ -58,14 +60,15 @@ export BMKGEN_ROBOT_PLUGINS=/path/to/bmk-robot-galaxea-r1pro
 
 ```bash
 tools/download_assets.sh <assets_root>                                     # both models
-python tools/build_r1pro_wuji.py --root <assets_root>/robot/galaxea_r1pro   # -> r1pro_wuji.usda (any python with pxr)
+python tools/build_r1pro_wuji.py --root <assets_root>/robot/galaxea_r1pro --ee gripper   # -> r1pro_gripper.usda (default robot)
+python tools/build_r1pro_wuji.py --root <assets_root>/robot/galaxea_r1pro              # -> r1pro_wuji.usda (robot.hand: wuji)
 <isaac python> tools/hand_load_test.py --usd <assets_root>/robot/galaxea_r1pro/r1pro_wuji.usda   # optional load check
 ```
 
 `<assets_root>` is create_bmk's `paths.assets_root` (site config; in the Isaac container it is `/geniesim_assets`).
 The preset expects exactly these files:
 
-- `{assets_root}/robot/galaxea_r1pro/r1pro_wuji.usda` (simulation: built above)
+- `{assets_root}/robot/galaxea_r1pro/r1pro_gripper.usda` (simulation, gripper: built above) or `r1pro_wuji.usda` (Wuji)
 - `{assets_root}/robot/galaxea_r1pro/r1pro/urdf/r1pro_original_mirror.urdf` (kinematics: s3 / s5 / oracle IK)
 
 The build bakes in: Wuji hand on `right_arm_link7` as one articulation (46 dofs), the articulation root on a world
@@ -86,7 +89,8 @@ scene:
   usd: "{assets_root}/background/my_scene/background.usda"
 assets:
   - {id: cola, path: "{assets_root}/objects/.../cola.usda"}
-robot: {preset: r1pro}                  # = {plugin: galaxea_r1pro, preset: r1pro}; keys next to it override the preset
+robot: {preset: r1pro}                  # the R1 Pro gripper; {preset: r1pro, hand: wuji} for the Wuji Hand 2.2
+                                        # (= {plugin: galaxea_r1pro, preset: r1pro}; keys next to it override the preset)
 tasks:
   templates: []
   capability:                           # templates the R1 Pro reference solution runs: pick_place, place_on,
@@ -97,7 +101,8 @@ layout: {per_task: 10, min_layouts: 5, n_try: 3000}
 physics: {workers: 1}
 ```
 
-Start from a template in `projects/` (they use our store sandbox scene; swap scene, assets and surface names). Then:
+Start from a template in `projects/` (our store sandbox scene; `galax_*.yaml` use the Wuji hand,
+`galax_grs1_gripper.yaml` the gripper; swap scene, assets and surface names). Then:
 
 ```bash
 .venv/bin/python -m bmkgen.cli run projects/my_scene_pick_r1pro.yaml --until s6_build   # tasks, layouts, task USDs, plans
