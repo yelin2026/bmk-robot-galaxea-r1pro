@@ -130,6 +130,73 @@ class GalaxeaR1Pro(RobotPlugin):
                                             "unsupported": False, "error": f"{type(e).__name__}: {e}"[:300]}}
         return {"ok": bool(r["ok"]), "detail": {**r, "plannable": bool(r["ok"]), "unsupported": False, "error": ""}}
 
+    def s5_accept_check(self, w, task, L) -> Optional[dict]:
+        """layout.curobo_prefilter (off by default): pre (= true) | replay | plan | path | both. Every layout about to be
+        accepted (serially, in s5 _fold; the parallel sampling workers never start cuRobo) is pre-planned by
+        s5_curobo.py in the cuRobo venv (env CUROBO_PYTHON / layout.curobo_python / site paths.curobo_python): the
+        reference solution replayed kinematically (no grasp plan / grasp cost > s5_curobo.GCOST_MAX rejects:
+        curobo_replay), and with pre its approach to the pre-grasp checked against the scene + cart + objects (deeper
+        than s5_curobo.PATH_PEN_M rejects: curobo_path); plan / path / both add the MotionGen segment plans / all
+        replayed phases (they reject successful layouts too). 12-08: PLC-1 28 -> 50 %, PLC-2 36 -> 55 %, GRS-3 29 -> 67 %
+        reference-solution success, 0/21 good layouts rejected. Worker log <out>/s5_curobo_worker.log; a worker failure
+        never rejects. None = keep, else the failed plan check to store"""
+        if not w.cfg.get("curobo_prefilter") or getattr(w, "plan_model", "g2") != "r1pro":
+            return None
+        d = ((L.checks or {}).get("plan") or {}).get("detail") or {}
+        if d.get("kind") == "nav" or not d.get("torso_grasp"):
+            return None
+        from . import r1pro_task
+        p = r1pro_task.plan(task, L, w.metas(), w.meta)
+        if p.get("error") or p.get("kind") != "pick_place":
+            return None
+        r = self._curobo(w, L, p, dict(d))
+        L.checks["plan"]["detail"]["curobo"] = r.get("curobo")
+        if r["ok"]:
+            return None
+        return {"ok": False, "detail": {**r, "plannable": False}}
+
+    def _curobo(self, w, L, p: dict, r: dict) -> dict:
+        import time as _time
+        from bmkgen import sitecfg
+        from . import s5_curobo
+        if getattr(w, "_curobo", None) is None:
+            py = w.cfg.get("curobo_python") or sitecfg.path("curobo_python")
+            w._curobo = s5_curobo.Client(py, str(w.ctx.out / "s5_curobo_worker.log"), log=w.ctx.log)
+        metas = w.metas()
+        raw = getattr(w.ctx.p, "raw", None) or {}
+
+        def usd_of(aid):
+            a = metas.get(aid)
+            return (a.usd if a and a.usd else next((x["path"] for x in w.ctx.p.assets if x["id"] == aid), ""))
+        objs = [{"name": pl.prim.rsplit("/", 1)[-1], "usd": usd_of(pl.asset_id), "xyz": [float(v) for v in pl.xyz],
+                 "yaw": float(pl.yaw_deg)} for pl in L.placements]
+        for prim, fo in (L.params.get("floor_objects") or {}).items():
+            if any(o["name"] == prim.rsplit("/", 1)[-1] for o in objs):
+                continue
+            objs.append({"name": prim.rsplit("/", 1)[-1], "usd": usd_of(fo.get("asset_id")),
+                         "xyz": [float(fo["xy"][0]), float(fo["xy"][1]), float(fo.get("z", 0.0))],
+                         "yaw": float(fo.get("yaw_deg", 0.0))})
+        plan = dict(p, torso_hint={"joints": list(R1.TORSO), "grasp": r.get("torso_grasp"), "place": r.get("torso_place")},
+                    _path=str(w.ctx.art / "s6_build" / p.get("task_id", "t") / f"{L.name}_plan_r1pro.json"))
+        t0 = _time.time()
+        mode = str(w.cfg.get("curobo_prefilter"))
+        if mode.lower() in ("true", "1", "yes", "on"):
+            mode = "pre"
+        res = w._curobo.check({"plan": plan, "objects": objs, "bg_usd": (raw.get("scene") or {}).get("usd"),
+                               "path_map": [list(x) for x in w.ctx.p.path_map], "mode": mode})
+        summ = {"ok": bool(res.get("ok", True)), "plan_ok": res.get("plan_ok"), "path_ok": res.get("path_ok"),
+                "reasons": (res.get("reasons") or [])[:8], "error": res.get("error", "")[:200],
+                "secs": round(_time.time() - t0, 2), "mode": mode, "oracle": res.get("oracle")}
+        out = dict(r, curobo=summ)
+        if res.get("error"):
+            return out
+        replay_bad = any(x.startswith("replay:") for x in res.get("reasons") or [])
+        bad_plan = res.get("plan_ok") is False and mode in ("plan", "both")
+        bad_path = res.get("path_ok") is False and mode in ("pre", "path", "both")
+        if replay_bad or bad_plan or bad_path:
+            out.update(ok=False, kind="curobo_replay" if replay_bad else ("curobo_plan" if bad_plan else "curobo_path"))
+        return out
+
     # ------------------------------------------------------------------ s6
     def s6_build(self, ctx, tasks, keep, scene, assets, card, errors) -> Optional[dict]:
         """one task USD per layout for evaluate_sim_bmk's R1 Pro runner + manifest_r1pro.json + the reference-solution

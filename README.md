@@ -17,6 +17,9 @@ bmk_robot_galaxea_r1pro/     the plugin package (create_bmk imports it as bmk_ro
   r1pro_task.py              s6: task USD per layout, manifest_r1pro.json, reference-solution plans, contract
   oracle_server.py           reference-solution policy server (websocket, protocol r1pro-bmk/0.1)
   r1pro_export.py            evaluation package of an accepted BMK
+  curobo_env.py, curobo_planner.py   cuRobo world (task USD) + R1 Pro/Wuji robot, MotionGen process for the oracle
+  curobo_s5_env.py, s5_curobo.py     s5 pre-plan filter (layout.curobo_prefilter) in the cuRobo venv
+  data/r1pro_curobo_spheres.json     collision spheres of the R1 Pro links (tools/curobo_spheres.py)
   data/r1pro.json            robot config (joints, torso search, collision spheres, Wuji mount / TCP)
 tools/
   download_assets.sh         fetch R1 Pro + Wuji models into <assets_root>/robot/galaxea_r1pro/
@@ -24,6 +27,7 @@ tools/
   hand_load_test.py          Isaac load check of the combined USD
   hand_subtests.py           Wuji grasp sub-tests (hold / carry / slip per object, grasp type)
   r1pro_episode.sh           one episode on a sim host (oracle server + evaluate_sim_bmk runner)
+  curobo_offline.py, curobo_spheres.py   cuRobo sub-test of the oracle on a manifest / sphere export
   r1_accept.py               acceptance (s7-s9 equivalent): reference solution + null policies on the sim hosts
 projects/                    project templates (our store sandbox BMKs: GRS-1/2/3, PLC-1/2/3, NAV, NAV-avoid)
 docs/R1PRO.md                interface contract: task USD, manifest, plan, policy protocol, judge hook
@@ -107,8 +111,9 @@ What each stage does for the R1 Pro (plugin hooks, see create_bmk `bmkgen/robot_
 | s1b | object-only physics tests (no Wuji grasp rig in create_bmk's physics_tests yet: `tools/hand_subtests.py`) |
 | s3 | robot card from `r1pro.profile` (torso + right arm chain, Wuji TCP), holonomic base, footprint front/back/wide |
 | s5 | store samplers without an IRM with the R1 Pro stance geometry; plan check = arm + torso IK (`r1pro_reach.check`) |
+| s5 (optional) | `layout.curobo_prefilter: pre` pre-plans each layout before acceptance with cuRobo (`s5_curobo.py`, needs a cuRobo venv: `CUROBO_PYTHON` / site `paths.curobo_python`) |
 | s6 | `r1pro_tasks/` task USDs, `manifest_r1pro.json`, `<layout>_plan_r1pro.json` (no genie_sim stages s7-s11) |
-| accept | `tools/r1_accept.py`: reference solution (`oracle_server.py`) + stand_still / declare_done / flail per layout |
+| accept | `tools/r1_accept.py`: reference solution (`oracle_server.py`, whole cuRobo joint trajectories per arm segment when a cuRobo venv is found; `ORACLE_CUROBO=0` = per-point IK) + stand_still / declare_done / flail per layout |
 
 ### Running episodes on your hosts
 
