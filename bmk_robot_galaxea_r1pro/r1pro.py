@@ -23,6 +23,7 @@ import numpy as np
 
 URDF_REL = "robot/galaxea_r1pro/r1pro/urdf/r1pro_original_mirror.urdf"     # under the assets root
 USD_REL = "robot/galaxea_r1pro/r1pro_wuji.usda"                            # combined R1 Pro + Wuji (tools/build_r1pro_wuji.py)
+USD_REL_GRIPPER = "robot/galaxea_r1pro/r1pro_gripper.usda"                 # R1 Pro + its own gripper (--ee gripper)
 BASE_LINK = "base_link"
 BASE_JOINTS = {"x": "base_footprint_x_joint", "y": "base_footprint_y_joint", "yaw": "base_footprint_rz_joint"}
 LOCKED_JOINTS = ["base_footprint_z_joint", "base_footprint_rx_joint", "base_footprint_ry_joint"]
@@ -70,6 +71,57 @@ WUJI = {
                     "r_ring_finger_dip": 0.9, "r_pinky_mcp_flex": 1.3, "r_pinky_pip": 1.4, "r_pinky_dip": 0.9},
 }
 HAND_GRIP_JOINT = "r_index_finger_mcp_flex"        # judge hook gripper state (docs/R1PRO.md)
+
+# the R1 Pro's own right parallel gripper (default end effector; r1pro_gripper.py), same keys as WUJI
+from . import r1pro_gripper as _G   # noqa: E402
+GRIPPER = {
+    "mount_link": "right_gripper_link", "mount_xyz": list(_G.LINK7_TO_GRIPPER), "mount_rpy": [0.0, 0.0, 0.0],
+    "ee_link": "right_arm_link7",
+    "tcp_xyz": list(_G.TYPES["power"]["tcp_xyz"]),
+    "approach": list(_G.TYPES["power"]["approach"]),
+    "closing": list(_G.TYPES["power"]["closing"]),
+    "hand_open": dict(_G.OPEN), "hand_closed": dict(_G.CLOSED),
+}
+
+# active end effector (robot.hand: none / gripper -> "gripper", wuji -> "wuji_hand"), set by the plugin hooks for the
+# project being processed (plugin.py set_ee) and by the oracle from plan["end_effector"]
+EE = "gripper"
+EE_NAMES = {"gripper": "gripper", "": "gripper", "wuji": "wuji_hand", "wuji_hand": "wuji_hand"}
+
+
+def ee_of(robot) -> str:
+    h = str((robot or {}).get("hand") or "").lower()
+    if h not in EE_NAMES:
+        raise ValueError(f"robot.hand {h!r}: the Galaxea R1 Pro has gripper (default) or wuji")
+    return EE_NAMES[h]
+
+
+def set_ee(name: str) -> str:
+    global EE
+    EE = EE_NAMES.get(str(name or "").lower(), name) if name else "gripper"
+    if EE not in ("gripper", "wuji_hand"):
+        raise ValueError(f"end effector {name!r}: gripper | wuji_hand")
+    return EE
+
+
+def ee_cfg() -> dict:
+    return GRIPPER if EE == "gripper" else WUJI
+
+
+def hand_module():
+    """r1pro_gripper or r1pro_hand (Wuji) for the active end effector"""
+    if EE == "gripper":
+        return _G
+    from . import r1pro_hand
+    return r1pro_hand
+
+
+def grip_joint() -> str:
+    return _G.GRIP_JOINT if EE == "gripper" else HAND_GRIP_JOINT
+
+
+def usd_rel() -> str:
+    return USD_REL_GRIPPER if EE == "gripper" else USD_REL
 # TODO(r1pro_hand): grasp width limits of the Wuji hand per grasp type; bmk_robot_galaxea_r1pro/r1pro_hand.py (other session)
 # owns them, these are the fallback until it exists
 WUJI_MAX_W_FALLBACK = {"power": 0.085, "pinch": 0.06}
@@ -83,7 +135,9 @@ PHYSICS_HZ = 120.0
 
 
 def hand_limits() -> Dict[str, float]:
-    """max grasp width per grasp type: r1pro_hand's when that module exists, else the fallback"""
+    """max grasp width per grasp type of the active end effector (Wuji: r1pro_hand's, else the fallback)"""
+    if EE == "gripper":
+        return dict(_G.MAX_WIDTH_M)
     try:
         from . import r1pro_hand as H                       # noqa: WPS433 - optional (written by another session)
         for name in ("MAX_WIDTH_M", "MAX_GRASP_WIDTH_M", "WIDTH_MAX_M"):
@@ -105,22 +159,23 @@ def max_width() -> float:
 def tool_offset() -> np.ndarray:
     """4x4 TCP in the ee link (right_arm_link7): z = approach (palm normal), y = closing (thumb -> index), x = y x z,
     origin at the pinch point (as tools/xrobot/plan_xrobot.py)"""
-    az, cy = np.asarray(WUJI["approach"], float), np.asarray(WUJI["closing"], float)
+    E = ee_cfg()
+    az, cy = np.asarray(E["approach"], float), np.asarray(E["closing"], float)
     off = np.eye(4)
     off[:3, :3] = np.column_stack([np.cross(cy, az), cy, az])
-    off[:3, 3] = WUJI["tcp_xyz"]
+    off[:3, 3] = E["tcp_xyz"]
     return off
 
 
 def init_joints() -> Dict[str, float]:
     """start posture (rad): torso upright, right arm at q_rest, left arm parked, hand open"""
-    return {**TORSO_UPRIGHT, **Q_REST, **OTHER_ARM, **WUJI["hand_open"]}
+    return {**TORSO_UPRIGHT, **Q_REST, **OTHER_ARM, **ee_cfg()["hand_open"]}
 
 
 def control() -> dict:
     return {"physics_hz": PHYSICS_HZ, "control_hz": CONTROL_HZ, "physics_step": PHYSICS_HZ,
             "runner": "evaluate_sim_bmk tools/r1pro/run_episode.py", "interface": "r1pro-bmk/0.1",
-            "actions": [{"name": "q", "joints": TORSO + ARM + list(WUJI["hand_open"]),
+            "actions": [{"name": "q", "joints": TORSO + ARM + list(ee_cfg()["hand_open"]),
                          "note": "absolute targets (torso / right arm / hand), rows per control step"},
                         {"name": "base", "dims": ["x", "y", "yaw_deg"], "frame": "world",
                          "note": "runner rate-limits to 0.6 m/s, 90 deg/s (virtual joints)"},
@@ -128,8 +183,9 @@ def control() -> dict:
                         {"name": "done"}],
             "stance_tolerance": [0.01, 2.0],         # virtual base joints: TCP tracking 0.3 cm (xrobot)
             "body_joints": TORSO, "base_joints": BASE_JOINTS, "other_arm": OTHER_ARM,
-            "hand": {"grip_joint": HAND_GRIP_JOINT, "open": WUJI["hand_open"], "closed": WUJI["hand_closed"],
-                     "max_width_m": hand_limits()}}
+            "hand": {"end_effector": EE, "grip_joint": grip_joint(), "open": ee_cfg()["hand_open"],
+                     "closed": ee_cfg()["hand_closed"], "max_width_m": hand_limits(),
+                     "runner_cfg": "configs/r1pro_gripper.json" if EE == "gripper" else "configs/r1pro_hand.json"}}
 
 
 def profile(urdf) -> dict:
@@ -140,16 +196,18 @@ def profile(urdf) -> dict:
     fwd = dict(tuck, right_arm_joint1=-1.4, right_arm_joint2=-0.2, right_arm_joint4=-1.0)
     search = {k: list(v) for k, v in TORSO_SEARCH.items()}
     search["torso_joint4"] = [0.0, 0.0]
-    arm = {"name": "right", "base_link": BASE_LINK, "joints": TORSO + ARM, "ee_link": WUJI["ee_link"],
+    E = ee_cfg()
+    arm = {"name": "right", "base_link": BASE_LINK, "joints": TORSO + ARM, "ee_link": E["ee_link"],
            "ee_offset": tool_offset().ravel().tolist(), "tuck": tuck,
            "ik": {"search": search, "arm_joints": ARM, "constraints": [], "seeds": [tuck, lean, fwd], "rest": tuck,
                   "shoulder_link": SHOULDER_LINK, "params": {"joint_margin": 0.05}}}
-    hand_j = list(WUJI["hand_open"])
-    grippers = {"right": {"kind": "dexterous", "base_link": WUJI["mount_link"], "joints": hand_j, "pads": [],
+    hand_j = list(E["hand_open"])
+    grippers = {"right": {"kind": "parallel" if EE == "gripper" else "dexterous", "base_link": E["mount_link"],
+                          "joints": hand_j, "pads": [],
                           "open_q": 0.0, "closed_q": 1.0,
                           "command": {"field": "hand", "open": 0.0, "closed": 1.0}}}
     init = {"arms": {"right": dict(Q_REST), "left": dict(OTHER_ARM)}, "waist": dict(TORSO_UPRIGHT),
-            "hand": dict(WUJI["hand_open"]), "source": "tools/xrobot/robots/r1pro.json q_rest / other_arm / hand_open"}
+            "hand": dict(E["hand_open"]), "source": "tools/xrobot/robots/r1pro.json q_rest / other_arm / hand_open"}
     wheels = [l for l in ("wheel_motor_link1", "wheel_motor_link2", "wheel_motor_link3") if l in getattr(urdf, "links", {})]
     return {"kind": "r1pro", "arms": [arm], "grippers": grippers, "init": init, "base_links": [BASE_LINK],
             "wheel_links": wheels, "head_links": [], "source": "code"}
@@ -159,7 +217,7 @@ def chain(urdf_path: str):
     """bmkgen.kin chain base_link -> TCP (Wuji pinch point) of the R1 Pro URDF"""
     from bmkgen import kin
     U = kin.URDF(urdf_path)
-    return U.chain(BASE_LINK, WUJI["ee_link"], ee_offset=tool_offset(), q_default={**TORSO_UPRIGHT, **Q_REST})
+    return U.chain(BASE_LINK, ee_cfg()["ee_link"], ee_offset=tool_offset(), q_default={**TORSO_UPRIGHT, **Q_REST})
 
 
 def deg(q: Dict[str, float]) -> Dict[str, float]:

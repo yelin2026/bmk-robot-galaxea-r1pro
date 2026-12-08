@@ -1,8 +1,9 @@
-"""create_bmk robot plugin `galaxea_r1pro`: Galaxea R1 Pro (holonomic base, 4-joint torso, 7-dof arms) + Wuji Hand
-2.2 on the right arm. The hooks are documented in create_bmk bmkgen/robot_api.py; the interface contract of the
-runner / manifest / plans is docs/R1PRO.md.
+"""create_bmk robot plugin `galaxea_r1pro`: Galaxea R1 Pro (holonomic base, 4-joint torso, 7-dof arms) with its own
+right parallel gripper (default) or the Wuji Hand 2.2. The hooks are documented in create_bmk bmkgen/robot_api.py; the
+interface contract of the runner / manifest / plans is docs/R1PRO.md.
 
-    robot: {preset: r1pro}                        # or {plugin: galaxea_r1pro, preset: r1pro}
+    robot: {preset: r1pro}                        # R1 Pro gripper (robot/galaxea_r1pro/r1pro_gripper.usda)
+    robot: {preset: r1pro, hand: wuji}            # Wuji Hand 2.2 (robot/galaxea_r1pro/r1pro_wuji.usda)
 """
 from __future__ import annotations
 
@@ -17,15 +18,12 @@ from bmkgen.robot_api import RobotPlugin
 from . import r1pro as R1
 
 PRESET_R1PRO = {
-    "id": "r1pro_wuji",
     "kind": "r1pro",
-    "platform": "r1pro_wuji",
     "sim": "r1pro_isaac",
-    # combined R1 Pro + Wuji USD (tools/build_r1pro_wuji.py); kinematics: the R1 Pro URDF + the Wuji TCP on
-    # right_arm_link7 (r1pro.py)
-    "usd": "{assets_root}/" + R1.USD_REL,
+    # kinematics: the R1 Pro URDF + the TCP of the end effector on right_arm_link7 (r1pro.py); id / platform / usd /
+    # end_effector follow robot.hand (expand_robot): gripper (default) -> r1pro_gripper.usda, wuji -> r1pro_wuji.usda
+    # (tools/build_r1pro_wuji.py [--ee gripper])
     "urdf": "{assets_root}/" + R1.URDF_REL,
-    "end_effector": "wuji_hand",
     "mobile": True,
 }
 
@@ -48,8 +46,30 @@ class GalaxeaR1Pro(RobotPlugin):
     oracle_server = "bmk_robot_galaxea_r1pro/oracle_server.py"
     episode_script = "tools/r1pro_episode.sh"
 
+    # ------------------------------------------------------------------ project
+    def expand_robot(self, robot: dict) -> dict:
+        ee = R1.ee_of(robot)                      # gripper (no robot.hand) | wuji_hand (robot.hand: wuji); else error
+        tag = "gripper" if ee == "gripper" else "wuji"
+        robot.setdefault("id", f"r1pro_{tag}")
+        robot.setdefault("platform", f"r1pro_{tag}")
+        robot.setdefault("usd", "{assets_root}/" + (R1.USD_REL_GRIPPER if ee == "gripper" else R1.USD_REL))
+        robot["end_effector"] = ee
+        return robot
+
+    def finalize_project(self, d: dict) -> dict:
+        r = d.get("robot") or {}
+        if r.get("kind") == "r1pro":
+            d["robot"] = self.expand_robot(dict(r))     # sections written without the preset
+        return d
+
+    @staticmethod
+    def _ee(robot) -> None:
+        """the active end effector of the module-level R1 Pro code (tool frame, hand module, spheres)"""
+        R1.set_ee(R1.ee_of(robot))
+
     # ------------------------------------------------------------------ s1b
     def s1b_rig(self, ctx, card, cfg) -> Optional[dict]:
+        self._ee(ctx.p.robot)
         """no gripper rig in physics_tests for the Wuji hand yet (grasp tests: tools/hand_subtests.py, r1pro_hand.py):
         max width 0 -> s1b runs the object-only tests (settle, incline, roll). usd: the URDF stands in (the s1b remote
         digest hashes the rig file; nothing loads it without grasp tests)"""
@@ -63,6 +83,7 @@ class GalaxeaR1Pro(RobotPlugin):
     s3_check_usd_z = False          # base_link on the floor, the virtual base joints carry the USD root
 
     def s3_profile(self, ctx, robot, urdf) -> Optional[dict]:
+        self._ee(robot)
         return R1.profile(urdf)
 
     def s3_base(self, ctx, robot, card, src) -> None:
@@ -74,13 +95,15 @@ class GalaxeaR1Pro(RobotPlugin):
         src.update(mobile="code", base="code", base_height_m="code", footprint_radius_m="code")
 
     def s3_gripper(self, ctx, robot, side, g):
-        """Wuji hand: widths from r1pro_hand (fallback constants); the hand limit is an object width (power grasp),
-        s1 subtracts GRASP_MARGIN_M from a jaw opening: add it back"""
+        """widths of the active end effector (gripper: r1pro_gripper, Wuji: r1pro_hand); the limit is an object
+        width, s1 subtracts GRASP_MARGIN_M from a jaw opening: add it back"""
         from bmkgen import rules
         from bmkgen.schema import Gripper
         wmax = round(R1.max_width() + rules.GRASP_MARGIN_M, 4)
-        gr = Gripper(kind="dexterous", joints=g["joints"], max_width_m=wmax, min_width_m=0.0, max_force_n=None,
-                     finger_length_m=None, source="bmk_robot_galaxea_r1pro/r1pro.py hand_limits (r1pro_hand)")
+        grip = R1.EE == "gripper"
+        gr = Gripper(kind="parallel" if grip else "dexterous", joints=g["joints"], max_width_m=wmax, min_width_m=0.0,
+                     max_force_n=60.0 if grip else None, finger_length_m=None,
+                     source=f"bmk_robot_galaxea_r1pro/r1pro.py hand_limits ({R1.EE})")
         return gr, {"max_width_m": wmax, "pads": [], "command": g.get("command"), "measure": {}}
 
     def s3_control(self, ctx, robot, prof, usd_z) -> Optional[dict]:
@@ -100,6 +123,7 @@ class GalaxeaR1Pro(RobotPlugin):
         samplers' geometry: the s3 reach maps let the torso lean unconstrained (top-grasp xmax ~1.2 m -> stances up to
         1.04 m from the edge), which the plan check rejects"""
         from bmkgen import rules
+        self._ee(w.ctx.p.robot)
         w.plan_model = "r1pro"
         w.cfg.update(verify_expand=False, irm=False, drive_clearance=False)
         g = GEOM_R1PRO
@@ -140,8 +164,8 @@ class GalaxeaR1Pro(RobotPlugin):
         replayed phases (they reject successful layouts too). 12-08: PLC-1 28 -> 50 %, PLC-2 36 -> 55 %, GRS-3 29 -> 67 %
         reference-solution success, 0/21 good layouts rejected. Worker log <out>/s5_curobo_worker.log; a worker failure
         never rejects. None = keep, else the failed plan check to store"""
-        if not w.cfg.get("curobo_prefilter") or getattr(w, "plan_model", "g2") != "r1pro":
-            return None
+        if not w.cfg.get("curobo_prefilter") or getattr(w, "plan_model", "g2") != "r1pro" or R1.EE == "gripper":
+            return None                       # the cuRobo model has the Wuji spheres: no prefilter for the gripper
         d = ((L.checks or {}).get("plan") or {}).get("detail") or {}
         if d.get("kind") == "nav" or not d.get("torso_grasp"):
             return None
@@ -202,6 +226,7 @@ class GalaxeaR1Pro(RobotPlugin):
         """one task USD per layout for evaluate_sim_bmk's R1 Pro runner + manifest_r1pro.json + the reference-solution
         plans (r1pro_task.py, docs/R1PRO.md); episodes run through tools/r1_accept.py"""
         from . import r1pro_task
+        self._ee(ctx.p.robot)
         man = r1pro_task.build_all(ctx, tasks, keep, scene, assets, card)
         subprocess.run(["chmod", "-R", "a+rwX", str(ctx.out)], check=False)
         for k, v in errors.items():
@@ -214,6 +239,8 @@ class GalaxeaR1Pro(RobotPlugin):
     # ------------------------------------------------------------------ export
     def export(self, project_path: str, task_id: str, **kw) -> dict:
         from . import r1pro_export
+        from bmkgen.pipeline import Project
+        self._ee(Project.load(project_path).robot)
         return r1pro_export.build(project_path, task_id, **kw)
 
 

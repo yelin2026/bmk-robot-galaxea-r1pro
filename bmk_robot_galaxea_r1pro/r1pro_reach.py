@@ -35,7 +35,9 @@ ELBOW_ABOVE_M = 0.07       # elbow joint centre above the support (link sphere 0
 KNEE_BEHIND_M = 0.13       # torso_link2 origin this far behind the chassis front (sphere 0.13)
 # Wuji hand body (palm + curled fingers) in right_arm_link7: between the mount (-0.03, 0, -0.03) and the pinch point
 # (-0.01, 0.079, -0.127); only for the ceiling (shelf board above) check
-HAND_SPHERES = [["right_arm_link7", [-0.02, 0.035, -0.08], 0.06]]
+HAND_SPHERES = [["right_arm_link7", [-0.02, 0.035, -0.08], 0.06]]          # Wuji palm
+GRIPPER_SPHERES = [["right_arm_link7", [-0.0295, 0.0, -0.175], 0.05],       # R1 Pro gripper body + fingers
+                   ["right_arm_link7", [-0.0295, 0.0, -0.215], 0.035]]
 CEIL_CLEAR_M = 0.04        # board thickness under a surface top (~2.5 cm) + margin
 
 _CH: Dict[str, object] = {}
@@ -82,7 +84,7 @@ class Solver:
         rnd = self.ch._seeds(q0, self.active, self.lo, self.hi, R1.TORSO_SEARCH, N_SEEDS, 0)
         self.seeds = np.clip(np.vstack([known, rnd]), self.lo, self.hi)
         self.sph = [(l, np.array([*o, 1.0]), r) for l, o, r in BODY_SPHERES]
-        self.hand_sph = [(l, np.array([*o, 1.0]), r) for l, o, r in HAND_SPHERES]
+        self.hand_sph = [(l, np.array([*o, 1.0]), r) for l, o, r in (GRIPPER_SPHERES if R1.EE == "gripper" else HAND_SPHERES)]
 
     def solve(self, Ts: List[np.ndarray], support_z: Optional[float] = None, seeds: Optional[np.ndarray] = None,
               ceiling_z: Optional[float] = None, front_x: float = R1.FOOTPRINT_FB[0]):

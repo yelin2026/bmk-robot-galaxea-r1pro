@@ -1,4 +1,7 @@
-"""Build the combined Galaxea R1 Pro + Wuji Hand 2.2 (right) robot USD: robot/galaxea_r1pro/r1pro_wuji.usda.
+"""Build the combined Galaxea R1 Pro + Wuji Hand 2.2 (right) robot USD: robot/galaxea_r1pro/r1pro_wuji.usda, or with
+--ee gripper the R1 Pro with its own right parallel gripper (OmniGibson r1pro.usda as is): r1pro_gripper.usda (same
+articulation root / base joints / gains / no gravity treatment; finger prismatic drives with the OmniGibson gains,
+finger friction HAND_MU; TCP Xform right_tcp at the gripper TCP, bmk_robot_galaxea_r1pro/r1pro_gripper.py).
 
 One layer with relative references to r1pro/usd/r1pro.usda (OmniGibson robot assets, MIT) and the Wuji right hand
 (wuji_hand2_2/.../usd/right/wujihand2_2.usd, github wuji-technology/wuji-description, MIT); everything baked in, so a
@@ -48,6 +51,8 @@ except Exception:                                                 # noqa: BLE001
 R1_REL = "r1pro/usd/r1pro.usda"
 HAND_REL = "wuji_hand2_2/hand2/hand2_2/body/usd/right/wujihand2_2.usd"
 OUT_NAME = "r1pro_wuji.usda"
+OUT_GRIPPER = "r1pro_gripper.usda"
+GRIPPER_FINGERS = ("right_gripper_finger_link1", "right_gripper_finger_link2")
 ROOT = "/r1pro"
 HAND = ROOT + "/right_hand"
 MOUNT_LINK = "right_arm_link7"
@@ -105,10 +110,13 @@ def drive(prim, kind, kp, kd, fmax, target=0.0):
     d.CreateTargetPositionAttr().Set(float(target))
 
 
-def build(root_dir: str, level: int = 9) -> str:
-    """level < 9: debug bisect builds (r1pro_wuji_L<level>.usda); 0 = xrobot run_xrobot.py replica"""
-    out = os.path.join(root_dir, OUT_NAME if level >= 9 else OUT_NAME.replace(".usda", f"_L{level}.usda"))
-    for rel in (R1_REL, HAND_REL):
+def build(root_dir: str, level: int = 9, ee: str = "wuji") -> str:
+    """level < 9: debug bisect builds (r1pro_wuji_L<level>.usda); 0 = xrobot run_xrobot.py replica.
+    ee: wuji (the Wuji Hand 2.2 replaces the right gripper) | gripper (the R1 Pro's own right gripper stays)"""
+    gripper = ee == "gripper"
+    name = OUT_GRIPPER if gripper else OUT_NAME
+    out = os.path.join(root_dir, name if level >= 9 else name.replace(".usda", f"_L{level}.usda"))
+    for rel in ((R1_REL,) if gripper else (R1_REL, HAND_REL)):
         if not os.path.exists(os.path.join(root_dir, rel)):
             raise SystemExit(f"missing {os.path.join(root_dir, rel)}")
     layer = Sdf.Layer.CreateNew(out) if not os.path.exists(out) else Sdf.Layer.FindOrOpen(out)
@@ -123,8 +131,8 @@ def build(root_dir: str, level: int = 9) -> str:
                              "sources": "r1pro: behavior-1k/omnigibson-robot-assets (MIT); hand: wuji-technology/"
                                         "wuji-description v2026.12.7 (MIT); gains: OmniGibson (MIT), wuji-sim (Apache-2.0)"}
 
-    # 1. drop the right gripper (+ camera, eef frame)
-    for n in REMOVE:
+    # 1. drop the right gripper (+ camera, eef frame) for the hand
+    for n in ([] if gripper else REMOVE):
         p = st.GetPrimAtPath(f"{ROOT}/{n}")
         if not p:
             raise SystemExit(f"no {ROOT}/{n} in r1pro.usda")
@@ -167,7 +175,10 @@ def build(root_dir: str, level: int = 9) -> str:
         attr(rf, "physxArticulation:sleepThreshold", Sdf.ValueTypeNames.Float, 0.0)
         attr(rf, "physxArticulation:stabilizationThreshold", Sdf.ValueTypeNames.Float, 0.0)
 
-    # 3. hand
+    # 3. hand (not with the gripper)
+    hand = st.DefinePrim(HAND, "Xform") if not gripper else None
+    if gripper:
+        return _finish_gripper(st, layer, rob, out, level)
     hand = st.DefinePrim(HAND, "Xform")
     hand.GetReferences().AddReference("./" + HAND_REL)
     st.GetPrimAtPath(f"{HAND}/root_joint").SetActive(False)       # world fixed joint + the hand's articulation root
@@ -290,15 +301,82 @@ def build(root_dir: str, level: int = 9) -> str:
     return out
 
 
+def _finish_gripper(st, layer, rob, out, level) -> str:
+    """drives, bodies and TCP of the R1 Pro with its own right gripper (steps 4-6 without the hand)"""
+    from bmk_robot_galaxea_r1pro import r1pro_gripper as G
+    for p in Usd.PrimRange(rob):
+        n = p.GetName()
+        if not (p.IsA(UsdPhysics.RevoluteJoint) or p.IsA(UsdPhysics.PrismaticJoint)):
+            continue
+        api(p, "PhysxJointAPI")
+        if n in BASE_LIN:
+            drive(p, "linear", OG_KP, OG_KD, BASE_FORCE)
+            attr(p, "physxJoint:maxJointVelocity", Sdf.ValueTypeNames.Float, BASE_VLIN)
+        elif n in BASE_ROT:
+            drive(p, "angular", OG_KP * D2R, OG_KD * D2R, BASE_FORCE)
+            attr(p, "physxJoint:maxJointVelocity", Sdf.ValueTypeNames.Float, BASE_VROT_DEG)
+        elif n in LOCKED:
+            drive(p, LOCKED[n], 1e8, 1e6, 1e9)
+        else:                                                      # torso / arms / both grippers' fingers
+            kind = "angular" if p.IsA(UsdPhysics.RevoluteJoint) else "linear"
+            d = UsdPhysics.DriveAPI.Get(p, kind)
+            fmax = d.GetMaxForceAttr().Get() if d else None
+            s = D2R if kind == "angular" else 1.0
+            fmax = fmax if fmax and math.isfinite(fmax) else 100.0
+            if n.startswith(("torso_joint", "right_arm_joint", "left_arm_joint")):
+                fmax *= BODY_EFFORT_SCALE
+            if n in G.FINGER_JOINTS:
+                drive(p, kind, G.FINGER_KP, G.FINGER_KD, G.FINGER_FORCE, target=G.OPEN_Q)
+            else:
+                drive(p, kind, OG_KP * s, OG_KD * s, fmax)
+    mat = UsdShade.Material.Define(st, f"{ROOT}/right_gripper_material")
+    mp = mat.GetPrim()
+    UsdPhysics.MaterialAPI.Apply(mp)
+    attr(mp, "physics:staticFriction", Sdf.ValueTypeNames.Float, HAND_MU)
+    attr(mp, "physics:dynamicFriction", Sdf.ValueTypeNames.Float, HAND_MU)
+    attr(mp, "physics:restitution", Sdf.ValueTypeNames.Float, 0.0)
+    n_body = n_wheel = n_fcol = 0
+    for p in Usd.PrimRange(rob):
+        if p.IsInstance() and any(f in p.GetPath().pathString for f in GRIPPER_FINGERS):
+            p.SetInstanceable(False)
+    for p in Usd.PrimRange(rob):
+        if p.HasAPI(UsdPhysics.RigidBodyAPI):
+            api(p, "PhysxRigidBodyAPI")
+            attr(p, "physxRigidBody:disableGravity", Sdf.ValueTypeNames.Bool, True)
+            api(p, "PhysxContactReportAPI")
+            attr(p, "physxContactReport:threshold", Sdf.ValueTypeNames.Float, 0.0)
+            n_body += 1
+        if p.HasAPI(UsdPhysics.CollisionAPI):
+            if "wheel" in p.GetPath().pathString:
+                attr(p, "physics:collisionEnabled", Sdf.ValueTypeNames.Bool, False)
+                n_wheel += 1
+            elif any(f in p.GetPath().pathString for f in GRIPPER_FINGERS):
+                UsdShade.MaterialBindingAPI.Apply(p).Bind(mat, UsdShade.Tokens.strongerThanDescendants, "physics")
+                api(p, "PhysxCollisionAPI")
+                attr(p, "physxCollision:contactOffset", Sdf.ValueTypeNames.Float, 0.002)
+                attr(p, "physxCollision:restOffset", Sdf.ValueTypeNames.Float, 0.0)
+                n_fcol += 1
+    t = UsdGeom.Xform.Define(st, f"{ROOT}/{MOUNT_LINK}/right_tcp")
+    t.ClearXformOpOrder()
+    t.AddTranslateOp(UsdGeom.XformOp.PrecisionDouble).Set(Gf.Vec3d(*G.TYPES["power"]["tcp_xyz"]))
+    layer.customLayerData = {"generated_by": "create_bmk robots/galaxea_r1pro tools/build_r1pro_wuji.py --ee gripper",
+                             "sources": "r1pro: behavior-1k/omnigibson-robot-assets (MIT); gains: OmniGibson (MIT)"}
+    layer.Save()
+    print(f"[build] {out}: bodies {n_body}, wheel colliders off {n_wheel}, gripper finger colliders {n_fcol}")
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", required=True, help="the robot/galaxea_r1pro dir holding r1pro/ and wuji_hand2_2/")
     ap.add_argument("--level", type=int, default=9, help="debug bisect level (see build)")
     ap.add_argument("--copy_to", nargs="*", default=[], help="other galaxea_r1pro dirs to copy the usda into")
+    ap.add_argument("--ee", choices=["wuji", "gripper"], default="wuji",
+                    help="wuji: r1pro_wuji.usda (Wuji Hand 2.2); gripper: r1pro_gripper.usda (the R1 Pro's own gripper)")
     a = ap.parse_args()
-    out = build(a.root, a.level)
+    out = build(a.root, a.level, a.ee)
     for d in a.copy_to:
-        shutil.copy2(out, os.path.join(d, OUT_NAME))
+        shutil.copy2(out, os.path.join(d, os.path.basename(out)))
         print("[build] copied to", os.path.join(d, OUT_NAME))
 
 

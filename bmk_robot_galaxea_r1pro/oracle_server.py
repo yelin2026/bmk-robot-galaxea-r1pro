@@ -72,12 +72,13 @@ def unit(v):
 
 
 class Robot:
-    """kinematics of the right arm + torso (URDF) with the Wuji tool frame of a hand type"""
+    """kinematics of the right arm + torso (URDF) with the tool frame of a grasp type of the active end effector
+    (r1pro.set_ee: the R1 Pro gripper, r1pro_gripper.py, or the Wuji hand, r1pro_hand.py)"""
 
     def __init__(self):
         from bmkgen import kin
-        from bmk_robot_galaxea_r1pro import r1pro_hand as H
-        self.H = H
+        from bmk_robot_galaxea_r1pro import r1pro as _R1
+        self.H = _R1.hand_module()
         cfg = json.load(open(os.path.join(PLUGIN_ROOT, "bmk_robot_galaxea_r1pro", "data", "r1pro.json")))   # = create_bmk tools/xrobot/robots/r1pro.json
         self.cfg = cfg
         urdf = os.environ.get("R1PRO_URDF") or os.path.join(
@@ -434,10 +435,11 @@ class Oracle:
             else:
                 ap = np.array([math.cos(a), math.sin(a), 0.0])
                 fing = np.array([math.cos(a - math.pi / 2), math.sin(a - math.pi / 2), 0.0])
-            # link7 rotation: columns x = y cross z, y = approach, z = -fingers
-            y7, z7 = ap, -fing
-            R7 = np.column_stack([np.cross(y7, z7), y7, z7])
             Rg = np.column_stack([np.cross(fing, ap), fing, ap])          # tool frame of the chain (z ap, y closing)
+            # link7 rotation from the tool frame and the end effector's tool axes in link7 (Wuji: y = approach,
+            # z = -fingers; gripper: z = -approach, y = closing)
+            self.rob.chain(gtype)
+            R7 = Rg @ self.rob.offs[gtype][:3, :3].T
             Tg = np.eye(4)
             Tg[:3, :3] = Rg
             Tg[:3, 3] = centre + R7 @ (tcp0 - tcp_w)                     # chain TCP (tcp0) where tcp_w meets the centre
@@ -1230,8 +1232,11 @@ class Oracle:
         if self.rob is not None:
             self.trace(obs)
         if self.rob is None:
+            from bmk_robot_galaxea_r1pro import r1pro as _R1
+            _R1.set_ee(self.p.get("end_effector") or "wuji_hand")      # plans written before 12-08 evening: Wuji
             self.rob = Robot()
-            self.qcmd = {k: v for k, v in self.qnow(obs).items() if k.startswith(("torso_", "right_arm_", "left_arm_", "r_"))}
+            self.qcmd = {k: v for k, v in self.qnow(obs).items()
+                         if k.startswith(("torso_", "right_arm_", "left_arm_", "r_", "right_gripper_finger"))}
             self.home = dict(self.qcmd)
             self.plan_steps = self.build(obs)
             self.fk_check(obs)
@@ -1311,6 +1316,10 @@ def start_planner(plan, log_path):
     start-up. GPU: CUROBO_GPU (the episode's sim GPU)."""
     if os.environ.get("ORACLE_CUROBO", "1") == "0":
         print("[ORACLE] cuRobo off (ORACLE_CUROBO=0)", flush=True)
+        return None
+    if (plan.get("end_effector") or "wuji_hand") == "gripper" and os.environ.get("ORACLE_CUROBO_GRIPPER", "0") != "1":
+        # the cuRobo robot model (curobo_env) carries the Wuji hand spheres; the gripper runs the per-point IK paths
+        print("[ORACLE] cuRobo off for the R1 Pro gripper (ORACLE_CUROBO_GRIPPER=1 to try it)", flush=True)
         return None
     try:
         from bmk_robot_galaxea_r1pro.curobo_env import default_curobo_python

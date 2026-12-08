@@ -82,16 +82,26 @@ def build(project_path: str, task_id: str, max_layouts: int = 5, dest: str = "",
         d = root / "genie_sim_assets" / f.relative_to(clo.assets)
         d.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(f, d)
-    RUN_SRC = Path(os.environ.get("R1_EVAL_CODE", str(Path.home() / "codes/mss_wt_r1pro")))
-    for f in ("tools/r1pro/run_episode.py", "bmk/adapters/isaac_r1pro.py", "configs/r1pro_hand.json"):
+    # runner / adapter / hand configs: R1_EVAL_CODE, else the evaluate_sim_bmk the site config names (bmk_repo)
+    from bmkgen import sitecfg
+    from . import r1pro as R1
+    RUN_SRC = Path(os.environ.get("R1_EVAL_CODE") or sitecfg.get("paths.bmk_repo"))
+    hand_cfg = R1.control()["hand"]["runner_cfg"]
+    for f in ("tools/r1pro/run_episode.py", "bmk/adapters/isaac_r1pro.py", hand_cfg):
         d = root / "repo" / f
         d.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(RUN_SRC / f, d)
+        if (RUN_SRC / f).exists():
+            shutil.copy2(RUN_SRC / f, d)
+        elif f == hand_cfg:                     # an evaluate_sim_bmk without the config: write it from this plugin
+            R1.hand_module().write_runner_cfg(str(d))
+        else:
+            raise FileNotFoundError(f"{RUN_SRC / f}: set R1_EVAL_CODE to an evaluate_sim_bmk with the R1 Pro runner")
     (pdir / "manifest.json").write_text(json.dumps(entries, indent=1, ensure_ascii=False))
     REPO = Path(__file__).resolve().parents[1]                 # this plugin repo
     import bmkgen
     CORE = Path(bmkgen.__file__).resolve().parents[1]          # the create_bmk checkout
-    info = {"format": FORMAT, "project": name, "robot": "galaxea_r1pro + wuji_hand2_2 right (holonomic base on virtual joints; robot/galaxea_r1pro/r1pro_wuji.usda)",
+    info = {"format": FORMAT, "project": name, "robot": (f"galaxea_r1pro + {'its right parallel gripper' if R1.EE == 'gripper' else 'wuji_hand2_2 right'} (holonomic "
+                  f"base on virtual joints; {R1.usd_rel()})"), "end_effector": R1.EE, "hand_cfg": hand_cfg,
             "created": time.strftime("%Y-%m-%dT%H:%M:%S"), "manifest": str(rel / "manifest.json"),
             "task_id": task_id, "template": rep["template"], "layouts": [x["layout"] for x in entries],
             "ref_success": f"{len(entries)}/{len(entries)}",

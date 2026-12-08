@@ -62,6 +62,7 @@ def plan(task: TaskSpec, layout: Layout, assets: Dict[str, AssetMeta], scene: Op
     re-read from ground truth at run time."""
     sites = layout.params.get("sites") or []
     out = {"task_id": task.task_id, "layout": layout.name, "template": task.template, "arm": "right",
+           "end_effector": R1.EE,
            "start": [float(layout.robot_xy[0]), float(layout.robot_xy[1]), float(layout.robot_yaw_deg)]}
     if task.template in NAV_TEMPLATES:
         geo = layout.params.get("geo") or {}
@@ -116,7 +117,7 @@ def plan(task: TaskSpec, layout: Layout, assets: Dict[str, AssetMeta], scene: Op
     if cz is not None and mode == "place":
         out["sites"][1]["ceiling_z"] = cz
     if not out["grasps"]:
-        out["error"] = f"{aid}: no grasp fits the Wuji hand ({R1.max_width()} m)"
+        out["error"] = f"{aid}: no grasp fits the {R1.EE} ({R1.max_width()} m)"
     return out
 
 
@@ -170,7 +171,7 @@ def write_task_usd(f: Path, objects_layer: str, background_ctr: str, robot_usd_c
     robot.GetPrim().SetCustomDataByKey("r1pro", {"start": [x, y, yaw], "base_joints": json.dumps(R1.BASE_JOINTS),
                                                  "note": "base on the virtual joints, relative to this Xform"})
     layer.customLayerData = {"init_joint_positions_deg": init, "layout_json": json.dumps(layout_json, ensure_ascii=False),
-                             "robot": "r1pro_wuji", "source": "generative-sim-bmk bmk_robot_galaxea_r1pro/r1pro_task.py"}
+                             "robot": "r1pro_" + ("gripper" if R1.EE == "gripper" else "wuji"), "source": "generative-sim-bmk bmk_robot_galaxea_r1pro/r1pro_task.py"}
     layer.Save()
     return f
 
@@ -222,7 +223,8 @@ def build_layout(ctx, task: TaskSpec, layout: Layout, scene: SceneMeta, assets: 
     plan_path = ctx.path("s6_build", task.task_id, f"{layout.name}_plan_r1pro.json")
     plan_path.write_text(json.dumps(pl_, indent=1))
     return {"task": name, "task_id": task.task_id, "layout": layout.name, "template": task.template,
-            "spec": task.card_yaml, "card_id": task.bindings.get("card_id"), "platform": r.get("platform", "r1pro_wuji"),
+            "spec": task.card_yaml, "card_id": task.bindings.get("card_id"), "platform": r.get("platform", "r1pro_wuji"), "end_effector": R1.EE,
+            "hand_cfg": R1.control()["hand"]["runner_cfg"],
             "bindings": GT.card_bindings(task, layout, scene, assets), "robot": [float(v) for v in start],
             "arm": "right", "route": (layout.params.get("_nav") or {}).get("paths"),
             "stances": (layout.params.get("_nav") or {}).get("stances"),
