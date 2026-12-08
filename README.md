@@ -1,0 +1,129 @@
+# bmk-robot-galaxea-r1pro
+
+Robot plugin `galaxea_r1pro` for **create_bmk** (generative BMK pipeline, `bmkgen`): the **Galaxea R1 Pro**
+(holonomic base, 4-joint torso, 7-dof arms) with a **Wuji Hand 2.2** on the right arm. create_bmk generates tasks,
+layouts and task USDs for this robot; the episodes run in plain Isaac Sim through the evaluate_sim_bmk R1 Pro runner,
+with this repo's reference-solution server as the policy.
+
+This repo holds code and small data only. **No robot USD / URDF / mesh is included**: download the original models
+(below) and build the combined robot USD with the script here.
+
+```
+bmk_robot_galaxea_r1pro/     the plugin package (create_bmk imports it as bmk_robot_galaxea_r1pro)
+  plugin.py                  hooks: preset r1pro, s1b rig, s3 card, s5 stance geometry + plan check, s6 build, export
+  r1pro.py                   robot facts: joints, TCP, footprint, init pose, controller, s3 profile
+  r1pro_hand.py              Wuji grasp types (power / pinch), hand joint targets, TCP per type, width limits
+  r1pro_reach.py             arm + torso IK with body / ceiling clearance (s5 plan check, oracle)
+  r1pro_task.py              s6: task USD per layout, manifest_r1pro.json, reference-solution plans, contract
+  oracle_server.py           reference-solution policy server (websocket, protocol r1pro-bmk/0.1)
+  r1pro_export.py            evaluation package of an accepted BMK
+  data/r1pro.json            robot config (joints, torso search, collision spheres, Wuji mount / TCP)
+tools/
+  download_assets.sh         fetch R1 Pro + Wuji models into <assets_root>/robot/galaxea_r1pro/
+  build_r1pro_wuji.py        build robot/galaxea_r1pro/r1pro_wuji.usda (one articulation, drives, TCPs)
+  hand_load_test.py          Isaac load check of the combined USD
+  hand_subtests.py           Wuji grasp sub-tests (hold / carry / slip per object, grasp type)
+  r1pro_episode.sh           one episode on a sim host (oracle server + evaluate_sim_bmk runner)
+  r1_accept.py               acceptance (s7-s9 equivalent): reference solution + null policies on the sim hosts
+projects/                    project templates (our store sandbox BMKs: GRS-1/2/3, PLC-1/2/3, NAV, NAV-avoid)
+docs/R1PRO.md                interface contract: task USD, manifest, plan, policy protocol, judge hook
+examples/site.example.yaml   EXAMPLE site config (hosts / paths are placeholders)
+tests/test_galaxea_r1pro_plugin.py         plugin loads, preset / hooks / TCP sanity (no Isaac)
+```
+
+## 1. Install into create_bmk
+
+create_bmk loads plugins from `robots/<repo>/bmk_robot_*/` (git submodules) or from `BMKGEN_ROBOT_PLUGINS`.
+
+```bash
+cd create_bmk
+git submodule update --init robots/galaxea_r1pro      # already listed in .gitmodules
+# or, a checkout elsewhere:
+export BMKGEN_ROBOT_PLUGINS=/path/to/bmk-robot-galaxea-r1pro
+.venv/bin/python -m pytest -q robots/galaxea_r1pro/tests
+```
+
+## 2. Robot assets: download and build
+
+| model | source | license | goes to |
+|---|---|---|---|
+| Galaxea R1 Pro (USD, URDF `r1pro_original_mirror.urdf`) | Hugging Face dataset `behavior-1k/omnigibson-robot-assets`, `models/r1pro` | MIT | `<assets_root>/robot/galaxea_r1pro/r1pro/` |
+| Wuji Hand 2.2 (right hand USD / URDF) | github `wuji-technology/wuji-description`, release v2026.12.7 | MIT | `<assets_root>/robot/galaxea_r1pro/wuji_hand2_2/` |
+| hand drive gains (values copied into the build script) | `wuji-technology/wuji-sim` Isaac Lab profile | Apache-2.0 | — |
+
+```bash
+tools/download_assets.sh <assets_root>                                     # both models
+python tools/build_r1pro_wuji.py --root <assets_root>/robot/galaxea_r1pro   # -> r1pro_wuji.usda (any python with pxr)
+<isaac python> tools/hand_load_test.py --usd <assets_root>/robot/galaxea_r1pro/r1pro_wuji.usda   # optional load check
+```
+
+`<assets_root>` is create_bmk's `paths.assets_root` (site config; in the Isaac container it is `/geniesim_assets`).
+The preset expects exactly these files:
+
+- `{assets_root}/robot/galaxea_r1pro/r1pro_wuji.usda` (simulation: built above)
+- `{assets_root}/robot/galaxea_r1pro/r1pro/urdf/r1pro_original_mirror.urdf` (kinematics: s3 / s5 / oracle IK)
+
+The build bakes in: Wuji hand on `right_arm_link7` as one articulation (46 dofs), the articulation root on a world
+fixed joint with the base on virtual x / y / yaw joints, OmniGibson torso / arm gains, wuji-sim hand gains, friction,
+no gravity on robot links, TCP Xforms `right_tcp` (power) and `right_tcp_pinch`. Details in the script header.
+
+Episodes also need the evaluate_sim_bmk R1 Pro runner: `tools/r1pro/run_episode.py` + `bmk/adapters/isaac_r1pro.py`
+(evaluate_sim_bmk branch `r1pro-runner`).
+
+## 3. Use it in your BMK scene
+
+A project file selects the robot with its preset (or names the plugin explicitly):
+
+```yaml
+name: my_scene_pick_r1pro
+out: "{assets_root}/bmkgen_out/my_bmks/my_scene_pick_r1pro"
+scene:
+  usd: "{assets_root}/background/my_scene/background.usda"
+assets:
+  - {id: cola, path: "{assets_root}/objects/.../cola.usda"}
+robot: {preset: r1pro}                  # = {plugin: galaxea_r1pro, preset: r1pro}; keys next to it override the preset
+tasks:
+  templates: []
+  capability:                           # templates the R1 Pro reference solution runs: pick_place, place_on,
+    - {id: grs1, template: place_on,    # place_slot, shelf_to_cart, cart_to_surface, nav_point / nav_goto / nav_avoid
+       src: <surface from your s2 scene_meta>, dst: <surface>, bind: {obj: cola},
+       zh: ["..."], en: ["Pick up the cola and put it on the counter."]}
+layout: {per_task: 10, min_layouts: 5, n_try: 3000}
+physics: {workers: 1}
+```
+
+Start from a template in `projects/` (they use our store sandbox scene; swap scene, assets and surface names). Then:
+
+```bash
+.venv/bin/python -m bmkgen.cli run projects/my_scene_pick_r1pro.yaml --until s6_build   # tasks, layouts, task USDs, plans
+.venv/bin/python robots/galaxea_r1pro/tools/r1_accept.py run projects/my_scene_pick_r1pro.yaml --slots simhost-a:0,1
+PYTHONPATH=robots/galaxea_r1pro .venv/bin/python -m bmk_robot_galaxea_r1pro.r1pro_export projects/my_scene_pick_r1pro.yaml --task grs1
+```
+
+What each stage does for the R1 Pro (plugin hooks, see create_bmk `bmkgen/robot_api.py`):
+
+| stage | R1 Pro behaviour |
+|---|---|
+| s1b | object-only physics tests (no Wuji grasp rig in create_bmk's physics_tests yet: `tools/hand_subtests.py`) |
+| s3 | robot card from `r1pro.profile` (torso + right arm chain, Wuji TCP), holonomic base, footprint front/back/wide |
+| s5 | store samplers without an IRM with the R1 Pro stance geometry; plan check = arm + torso IK (`r1pro_reach.check`) |
+| s6 | `r1pro_tasks/` task USDs, `manifest_r1pro.json`, `<layout>_plan_r1pro.json` (no genie_sim stages s7-s11) |
+| accept | `tools/r1_accept.py`: reference solution (`oracle_server.py`) + stand_still / declare_done / flail per layout |
+
+### Running episodes on your hosts
+
+`tools/r1_accept.py` runs on the machine with the create_bmk checkout and starts episodes over ssh on sim hosts that
+share a filesystem with it. Set (examples in `examples/site.example.yaml`): `SIM` (sim root on the hosts),
+`MAP_FROM` / `MAP_TO` (assets root here / there), `EVAL_CODE` (evaluate_sim_bmk on the hosts), `BMKGEN_CODE`
+(create_bmk copy on the hosts **with `robots/galaxea_r1pro` inside**), `R1_CLI_HOST`. One episode by hand:
+
+```bash
+SIM=... EVAL_CODE=... BMKGEN_CODE=... MAP_FROM=... tools/r1pro_episode.sh <out>/manifest_r1pro.json <task> <run_dir> 24100 oracle 0
+```
+
+## Notes
+
+- Right arm only; left arm parked. Base on virtual joints (no wheel physics): TCP tracking 0.3 cm in Isaac.
+- The Wuji hand is driven per grasp type (power / pinch) with whole-hand joint targets; the judge hook reads
+  `r_index_finger_mcp_flex` as the gripper state (docs/R1PRO.md).
+- Keep `layout.per_task` above `min_layouts`: not every layout passes the reference solution (our GRS-3 needed 22).

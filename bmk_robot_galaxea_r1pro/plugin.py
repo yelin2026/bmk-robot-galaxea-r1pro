@@ -1,0 +1,153 @@
+"""create_bmk robot plugin `galaxea_r1pro`: Galaxea R1 Pro (holonomic base, 4-joint torso, 7-dof arms) + Wuji Hand
+2.2 on the right arm. The hooks are documented in create_bmk bmkgen/robot_api.py; the interface contract of the
+runner / manifest / plans is docs/R1PRO.md.
+
+    robot: {preset: r1pro}                        # or {plugin: galaxea_r1pro, preset: r1pro}
+"""
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+from pathlib import Path
+from typing import Optional
+
+from bmkgen.robot_api import RobotPlugin
+
+from . import r1pro as R1
+
+PRESET_R1PRO = {
+    "id": "r1pro_wuji",
+    "kind": "r1pro",
+    "platform": "r1pro_wuji",
+    "sim": "r1pro_isaac",
+    # combined R1 Pro + Wuji USD (tools/build_r1pro_wuji.py); kinematics: the R1 Pro URDF + the Wuji TCP on
+    # right_arm_link7 (r1pro.py)
+    "usd": "{assets_root}/" + R1.USD_REL,
+    "urdf": "{assets_root}/" + R1.URDF_REL,
+    "end_effector": "wuji_hand",
+    "mobile": True,
+}
+
+# store samplers without an IRM (create_bmk bmkgen/robots/g1_layouts.py) with the R1 Pro stance geometry: chassis
+# front 0.25 m ahead of base_link, right shoulder at (-0.08, -0.17) with the torso upright; the torso leans / lowers
+# the shoulder ~0.3 m forward. Base 0.30-0.45 m from the edge, item 0.42-0.66 m ahead of base_link (0.1-0.3 m into
+# the surface), 0.05-0.30 m right; r1pro_reach.check decides
+GEOM_R1PRO = {"ITEM_X": (0.42, 0.66), "EDGE_MIN_M": 0.29, "EDGE_MAX_M": 0.46, "ITEM_Y": (-0.30, -0.05),
+              "DROP_ABOVE_RIM_M": 0.15, "CART_ITEM_X": (0.42, 0.66), "CART_SIDE_GAP_M": 0.10, "CART_WALL_M": 0.012}
+
+
+class GalaxeaR1Pro(RobotPlugin):
+    name = "galaxea_r1pro"
+    presets = {"r1pro": PRESET_R1PRO}
+    kinds = ("r1pro",)
+    # the evaluate_sim_bmk R1 Pro runner (tools/r1pro/run_episode.py) runs the episodes; create_bmk builds s6 only,
+    # tools/r1_accept.py is the s7-s9 equivalent
+    sim_backends = {"r1pro_isaac": ("s6_build",)}
+    stance_geom = {"r1pro": GEOM_R1PRO}
+    oracle_server = "bmk_robot_galaxea_r1pro/oracle_server.py"
+    episode_script = "tools/r1pro_episode.sh"
+
+    # ------------------------------------------------------------------ s1b
+    def s1b_rig(self, ctx, card, cfg) -> Optional[dict]:
+        """no gripper rig in physics_tests for the Wuji hand yet (grasp tests: tools/hand_subtests.py, r1pro_hand.py):
+        max width 0 -> s1b runs the object-only tests (settle, incline, roll). usd: the URDF stands in (the s1b remote
+        digest hashes the rig file; nothing loads it without grasp tests)"""
+        arm = next((x for x in (card.arms if card else []) if x.name.startswith("r")), None) or \
+            (card.arms[0] if card and card.arms else None)
+        return {"usd": ctx.ctr(ctx.p.robot.get("urdf", "")), "arm": arm.name if arm else "right", "drive_joint": "",
+                "center_link": "", "base_link": "", "pad_links": [], "robot_base_link": "base_link",
+                "max_width_m": 0.0, "drive_max_force": 0.0}
+
+    # ------------------------------------------------------------------ s3
+    s3_check_usd_z = False          # base_link on the floor, the virtual base joints carry the USD root
+
+    def s3_profile(self, ctx, robot, urdf) -> Optional[dict]:
+        return R1.profile(urdf)
+
+    def s3_base(self, ctx, robot, card, src) -> None:
+        """holonomic base on virtual joints, base_link on the floor"""
+        card.mobile = bool(robot.get("mobile", True))
+        card.base = "holonomic"
+        card.base_height_m = float(robot.get("base_height_m", R1.BASE_HEIGHT_M))
+        card.footprint_radius_m = float(robot.get("footprint_radius_m", R1.FOOTPRINT_RADIUS_M))
+        src.update(mobile="code", base="code", base_height_m="code", footprint_radius_m="code")
+
+    def s3_gripper(self, ctx, robot, side, g):
+        """Wuji hand: widths from r1pro_hand (fallback constants); the hand limit is an object width (power grasp),
+        s1 subtracts GRASP_MARGIN_M from a jaw opening: add it back"""
+        from bmkgen import rules
+        from bmkgen.schema import Gripper
+        wmax = round(R1.max_width() + rules.GRASP_MARGIN_M, 4)
+        gr = Gripper(kind="dexterous", joints=g["joints"], max_width_m=wmax, min_width_m=0.0, max_force_n=None,
+                     finger_length_m=None, source="bmk_robot_galaxea_r1pro/r1pro.py hand_limits (r1pro_hand)")
+        return gr, {"max_width_m": wmax, "pads": [], "command": g.get("command"), "measure": {}}
+
+    def s3_control(self, ctx, robot, prof, usd_z) -> Optional[dict]:
+        return dict(R1.control(), init_state=prof.get("init", {}), platform=robot.get("platform"),
+                    gripper_command={s: g.get("command") for s, g in prof["grippers"].items()},
+                    base={"footprint_fb_m": list(R1.FOOTPRINT_FB), "usd_root_z": usd_z})
+
+    def s3_fk_note(self, robot) -> Optional[str]:
+        return "R1 Pro URDF (OmniGibson r1pro_original_mirror) + Wuji TCP; xrobot replays track it to 0.3 cm in Isaac"
+
+    def s3_spec_sheet(self, ctx, robot, card) -> None:
+        card.spec_sheet["footprint_m"] = list(R1.FOOTPRINT_M)     # [front, back, wide] around base_link (nav)
+
+    # ------------------------------------------------------------------ s5
+    def s5_setup(self, w) -> None:
+        """arm + torso IK of the reference solution on the R1 Pro URDF (r1pro_reach.check); stance ring from the
+        samplers' geometry: the s3 reach maps let the torso lean unconstrained (top-grasp xmax ~1.2 m -> stances up to
+        1.04 m from the edge), which the plan check rejects"""
+        from bmkgen import rules
+        w.plan_model = "r1pro"
+        w.cfg.update(verify_expand=False, irm=False, drive_clearance=False)
+        g = GEOM_R1PRO
+        w.stance_dist = (round(w.fp.front + rules.ROBOT_START_CLEARANCE_M, 3), g["EDGE_MAX_M"])
+        w.zone_r = (w.stance_dist[0] + 0.05, max(g["ITEM_X"][1], w.stance_dist[0] + 0.10))
+        w.ctx.log(f"[s5] plan check: R1 Pro arm + torso IK (galaxea_r1pro r1pro_reach.py); stance to edge {w.stance_dist} m")
+
+    def s5_plan_check(self, w, task, L) -> Optional[dict]:
+        """grasp / place reach with arm + torso IK at the s5 stances (r1pro_reach.check). detail.kind: grasp_reach,
+        grasp_body, grasp_margin, place_reach, no_grasp, unsupported, crash"""
+        from . import r1pro_reach, r1pro_task
+        try:
+            p = r1pro_task.plan(task, L, w.metas(), w.meta)
+            if p.get("error"):
+                unsupported = task.template not in r1pro_task.PLAN_TEMPLATES
+                ok = unsupported and not w.cfg.get("reject_unsupported")
+                return {"ok": bool(ok), "detail": {"model": "r1pro_arm_torso_ik", "plannable": False,
+                                                   "kind": "unsupported" if unsupported else "no_grasp",
+                                                   "unsupported": unsupported, "error": p["error"][:300]}}
+            if p.get("kind") == "nav":
+                return {"ok": True, "detail": {"model": "r1pro_arm_torso_ik", "plannable": True, "kind": "nav",
+                                               "unsupported": False, "error": ""}}
+            pl = next(x for x in L.placements if x.prim == p["obj_prim"])
+            To = r1pro_reach.planar_T(pl.xyz[0], pl.xyz[1], math.radians(pl.yaw_deg), pl.xyz[2])
+            r = r1pro_reach.check(w.card.urdf, p, To, jitter_m=float(w.cfg.get("r1pro_jitter_m", r1pro_reach.JITTER_M)))
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "detail": {"model": "r1pro_arm_torso_ik", "plannable": False, "kind": "crash",
+                                            "unsupported": False, "error": f"{type(e).__name__}: {e}"[:300]}}
+        return {"ok": bool(r["ok"]), "detail": {**r, "plannable": bool(r["ok"]), "unsupported": False, "error": ""}}
+
+    # ------------------------------------------------------------------ s6
+    def s6_build(self, ctx, tasks, keep, scene, assets, card, errors) -> Optional[dict]:
+        """one task USD per layout for evaluate_sim_bmk's R1 Pro runner + manifest_r1pro.json + the reference-solution
+        plans (r1pro_task.py, docs/R1PRO.md); episodes run through tools/r1_accept.py"""
+        from . import r1pro_task
+        man = r1pro_task.build_all(ctx, tasks, keep, scene, assets, card)
+        subprocess.run(["chmod", "-R", "a+rwX", str(ctx.out)], check=False)
+        for k, v in errors.items():
+            ctx.review.add(f"s6.{k}", "s6_build", f"layout not built: {v}", source="code")
+        bad = [m["task"] for m in man if json.loads(Path(m["plan"]).read_text()).get("error")]
+        ctx.log(f"[s6] {len(man)} R1 Pro task USDs for {sum(1 for t in tasks if keep[t.task_id])} specs; {len(errors)} "
+                f"layouts failed; {len(bad)} without a reference-solution plan")
+        return {"ok": bool(man), "r1pro_tasks": len(man), "failed": errors, "no_plan": bad, "tasks": [m["task"] for m in man]}
+
+    # ------------------------------------------------------------------ export
+    def export(self, project_path: str, task_id: str, **kw) -> dict:
+        from . import r1pro_export
+        return r1pro_export.build(project_path, task_id, **kw)
+
+
+PLUGIN = GalaxeaR1Pro()
