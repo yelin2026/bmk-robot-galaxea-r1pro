@@ -20,6 +20,7 @@ bmk_robot_galaxea_r1pro/     the plugin package (create_bmk imports it as bmk_ro
   curobo_env.py, curobo_planner.py   cuRobo world (task USD) + R1 Pro/Wuji robot, MotionGen process for the oracle
   curobo_s5_env.py, s5_curobo.py     s5 pre-plan filter (layout.curobo_prefilter) in the cuRobo venv
   data/r1pro_curobo_spheres.json     collision spheres of the R1 Pro links (tools/curobo_spheres.py)
+  (curobo_env / curobo_planner / curobo_s5_env + data are also copied into bmk-robot-agibot-g2: change both)
   data/r1pro.json            robot config (joints, torso search, collision spheres, Wuji mount / TCP)
 tools/
   download_assets.sh         fetch R1 Pro + Wuji models into <assets_root>/robot/galaxea_r1pro/
