@@ -186,7 +186,8 @@ class GalaxeaR1Pro(RobotPlugin):
         from . import s5_curobo
         if getattr(w, "_curobo", None) is None:
             py = w.cfg.get("curobo_python") or sitecfg.path("curobo_python")
-            w._curobo = s5_curobo.Client(py, str(w.ctx.out / "s5_curobo_worker.log"), log=w.ctx.log)
+            w._curobo = s5_curobo.Client(py, str(w.ctx.out / "s5_curobo_worker.log"), log=w.ctx.log,
+                                         urdf=w.ctx.local(w.card.urdf))     # this host's path (remote s5: mapped)
         metas = w.metas()
         raw = getattr(w.ctx.p, "raw", None) or {}
 

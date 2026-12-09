@@ -383,8 +383,9 @@ class Client:
     once per s5 run); check() returns the worker's result dict, or {"ok": True, "error": ...} when the worker is
     unavailable (the prefilter never rejects on its own failure)"""
 
-    def __init__(self, python: str, log_path: str, log=print):
+    def __init__(self, python: str, log_path: str, log=print, urdf: str = ""):
         self.python, self.log_path, self.log = python, log_path, log
+        self.urdf = urdf                        # the R1 Pro URDF on this host (s5 resolves the card path for it)
         self.p = None
         self.dead = False
 
@@ -393,6 +394,10 @@ class Client:
         env = dict(os.environ, PYTHONUNBUFFERED="1")
         import bmkgen                         # the worker imports bmkgen (oracle_server -> bmkgen.kin) from this checkout
         env.setdefault("BMKGEN_CODE", os.path.dirname(os.path.dirname(os.path.abspath(bmkgen.__file__))))
+        if self.urdf:                           # the worker's URDF and assets root (R1A yaml) on this host
+            env["R1PRO_URDF"] = self.urdf
+            if "/robot/galaxea_r1pro/" in self.urdf:
+                env.setdefault("ASSETS_ROOT", self.urdf.split("/robot/galaxea_r1pro/")[0])
         self.errf = open(self.log_path, "a")
         self.p = subprocess.Popen([self.python, "-m", "bmk_robot_galaxea_r1pro.s5_curobo", "--serve"], cwd=ROOT, env=env,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.errf, text=True, bufsize=1)
