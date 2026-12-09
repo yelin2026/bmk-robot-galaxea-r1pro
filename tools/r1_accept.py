@@ -98,6 +98,8 @@ def read_result(host, W):
           " o['hook']=f[-1]\nelse:\n o['end_reason']='no_result'\n"
           "import subprocess\no['sim_tail']=subprocess.run(['bash','-c','grep -v Warning '+W+'/sim.log | grep -E \"done:|Error|Traceback|fell|FELL\" | tail -4'],capture_output=True,text=True).stdout[-600:]\n"
           "o['oracle_tail']=subprocess.run(['bash','-c','tail -3 '+W+'/oracle.log'],capture_output=True,text=True).stdout[-500:]\n"
+          "try:\n s=json.load(open(W+'/oracle_summary.json')); o['regrasps']=s.get('regrasps'); "
+          "o['regrasp_events']=[(e.get('stage'),e.get('reason'),e.get('action')) for e in s.get('events') or []]\nexcept Exception: pass\n"
           "print(json.dumps(o))")
     rc, out = sh(host, f"/usr/bin/python3.12 -c {shlex.quote(py)} {shlex.quote(W)}", timeout=120)
     try:

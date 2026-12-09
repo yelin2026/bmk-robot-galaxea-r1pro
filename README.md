@@ -18,6 +18,7 @@ bmk_robot_galaxea_r1pro/     the plugin package (create_bmk imports it as bmk_ro
   r1pro_reach.py             arm + torso IK with body / ceiling clearance (s5 plan check, oracle)
   r1pro_task.py              s6: task USD per layout, manifest_r1pro.json, reference-solution plans, contract
   oracle_server.py           reference-solution policy server (websocket, protocol r1pro-bmk/0.1)
+  oracle_regrasp.py          failure checks + re-grasp after a failed grasp / drop (outer layer of the oracle)
   r1pro_export.py            evaluation package of an accepted BMK
   curobo_env.py, curobo_planner.py   cuRobo world (task USD) + R1 Pro/Wuji robot, MotionGen process for the oracle
   curobo_s5_env.py, s5_curobo.py     s5 pre-plan filter (layout.curobo_prefilter) in the cuRobo venv

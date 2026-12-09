@@ -29,6 +29,8 @@ PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))     # 
 ROOT = os.environ.get("BMKGEN_CODE") or os.path.dirname(os.path.dirname(PLUGIN_ROOT))
 sys.path[:0] = [PLUGIN_ROOT, ROOT]
 
+from bmk_robot_galaxea_r1pro.oracle_regrasp import RegraspMixin  # noqa: E402  failure checks + re-grasp (outer layer of step())
+
 PRE_UP, LIFT, PLACE_PRE, PLACE_ABOVE, UP = 0.05, 0.12, 0.10, 0.015, 0.10
 STEP_M = 0.01                     # straight segments: IK every STEP_M
 CTRL_HZ = 30.0
@@ -237,7 +239,9 @@ class Robot:
         return self.chain(gtype).fk(q)
 
 
-class Oracle:
+class Oracle(RegraspMixin):
+    LIFT_M = LIFT
+
     def __init__(self, plan, log, policy="oracle", cu=None):
         self.p, self.logf, self.policy = plan, log, policy
         self.cu = cu                 # bmk_robot_galaxea_r1pro.curobo_planner.PlannerClient (ORACLE_CUROBO=1) or None
@@ -474,6 +478,7 @@ class Oracle:
                 # shelf (board above known): strongly prefer the front approach (12-07 GRS-3: a 60 deg diagonal
                 # approach put the thumb / wrist into the shelf post)
                 cost = cost_g + w_b + w_u + 0.0001 * abs(yd - yaws[0]) + mode_pen
+                cost += self.rg_cand_pen(mode, byaw + math.radians(yd))   # re-grasp: away from the failed approach
             cand = {"cost": cost, "yaw": yd, "type": gtype, "mode": mode, "Tw": (Tg, Tp, Tl), "qg": qg,
                     "path_b": path_b, "path_u": path_u, "err": [round(w_b, 4), round(pe_g, 4), round(w_u, 4)],
                     # the per-point search would have stopped here (preference order of the candidate list)
@@ -1241,6 +1246,7 @@ class Oracle:
             self.plan_steps = self.build(obs)
             self.fk_check(obs)
             self.log(f"plan {self.p.get('task_id')} {self.p.get('layout')}: {[s[0] for s in self.plan_steps]}")
+            self.rg_note_start(obs)
         while True:
             if self.queue:
                 return self.queue.pop(0)
@@ -1248,6 +1254,8 @@ class Oracle:
                 return {}
             kind, arg = self.plan_steps[self.k]
             self.phase = kind
+            if self.regrasp_hook(obs, kind, arg):
+                continue
             if kind == "nav":
                 b = obs["base_pose"]
                 st = arg["stance"]
