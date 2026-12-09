@@ -71,6 +71,8 @@ def build(project_path: str, task_id: str, max_layouts: int = 5, dest: str = "",
             "task": e["task"], "task_id": task_id, "layout": e["layout"], "template": e["template"],
             "card_id": e.get("card_id"), "spec": str(rel / "cards" / f"{task_id}.yaml"), "contract": str(rel / "contract.yaml"),
             "platform": e["platform"], "base": e.get("base", "holonomic"), "bindings": e["bindings"], "robot": e["robot"], "arm": e["arm"],
+            # the runner's end effector config (run_episode.py --hand-cfg); manifests before 12-08 evening: Wuji
+            "end_effector": e.get("end_effector", "wuji_hand"), "hand_cfg": e.get("hand_cfg", "configs/r1pro_hand.json"),
             "instruction": e["instruction"], "instruction_zh": e.get("instruction_zh"), "scene_usd": e["scene_usd"],
             "t_max_steps": e["t_max_steps"], "control_hz": e["control_hz"], "physics_hz": e.get("physics_hz"),
             "objects": e.get("objects"), "plan": f"ref/plans/{e['task']}.json",
