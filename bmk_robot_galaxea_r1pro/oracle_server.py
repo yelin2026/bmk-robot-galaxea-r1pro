@@ -350,6 +350,13 @@ class Oracle(RegraspMixin):
         self.qcmd.update(qs[-1])
         return {"joint_names": keys, "q": rows}
 
+    @staticmethod
+    def release_axis() -> int:
+        """tool-frame axis the hand backs out along after a release: Wuji = y (the finger axis: the fingers slide out
+        of the wrap), R1 Pro gripper = z (the approach: y is the jaw's closing axis, backing out along it dragged an
+        open finger through the released object; 12-09 GRS-1 L0 / L1 / L3 tipped over, PLC-2 knocked neighbours)"""
+        return 2 if _ee() == "gripper" else 1
+
     def hand(self, gtype, which, dur):
         t = self.rob.H.TYPES[gtype]
         q_to = dict(t[which])
@@ -1143,12 +1150,13 @@ class Oracle(RegraspMixin):
         if rd is None:
             return None
         out = [rd[0]]
-        side_rel = abs(float(Tt_des[:3, 1][2])) < 0.7
+        rax = self.release_axis()
+        side_rel = abs(float(Tt_des[:3, rax][2])) < 0.7
         out.append(self.hand(self.gt, "pre" if side_rel else "open", RELEASE_S))
         q_from, T_from = rd[1], Tt_des
         w0 = 0.0
         if side_rel:
-            appr = Tt_des[:3, 1]
+            appr = Tt_des[:3, rax]
             Tt_back = Tt_des.copy()
             Tt_back[:3, 3] -= RETREAT * unit(np.array([appr[0], appr[1], 0.0]))
             # after the release: the per-point straight retreat first, cuRobo only when it is not reachable. 12-09 PLC-2
@@ -1203,7 +1211,8 @@ class Oracle(RegraspMixin):
             out.append(a1)
         # release to the pre-shape only (a full open swings the wrapped fingers sideways into slot neighbours: 12-08 PLC-2
         # L0 CanC pushed 4.7 cm at the withdrawal), then back out along the approach before going up
-        side_rel = abs(float(Tt_des[:3, 1][2])) < 0.7
+        rax = self.release_axis()
+        side_rel = abs(float(Tt_des[:3, rax][2])) < 0.7
         # top release: full open (the curled pre-shape hooked the apple and flipped it on the way up: 12-08 GRS-1 L1)
         out.append(self.hand(self.gt, "pre" if side_rel else "open", RELEASE_S))
         qa = dict(self.qnow(obs))
@@ -1211,7 +1220,7 @@ class Oracle(RegraspMixin):
         Tbi = np.linalg.inv(self.Tbase(obs))
         keys_ = self.rob.arm + self.rob.torso
         T_from = Tt_des
-        appr = Tt_des[:3, 1]
+        appr = Tt_des[:3, rax]
         q_from = {k: qa[k] for k in keys_}
         w0 = 0.0
         if side_rel:                                  # side-ish approach: retreat horizontally first
