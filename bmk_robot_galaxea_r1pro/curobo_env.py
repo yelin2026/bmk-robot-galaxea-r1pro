@@ -48,6 +48,12 @@ R1_COLLISION_LINKS = (["base_link", "torso_link1", "torso_link2", "torso_link3",
 WUJI_SPHERES = ([[x, 0.0, z, 0.032] for x in (-0.05, -0.012) for z in (-0.06, -0.10, -0.14)]
                 + [[x, 0.012, z, 0.02] for x in (-0.065, -0.035, -0.005) for z in (-0.18, -0.215)]
                 + [[0.025, 0.03, -0.085, 0.022]])
+# R1 Pro's own gripper (default end effector) in the right_arm_link7 frame, fingers open: OmniGibson's cuRobo spheres of
+# right_gripper_link / finger links / realsense moved into link7 (tools/curobo_spheres.py --urdf -> data json
+# "_gripper_link7"); this list is the fallback when the json has none
+GRIPPER_SPHERES_FALLBACK = ([[-0.0295, 0.0, -0.124, 0.04]] + [[x, y, -0.153, 0.015] for x in (-0.0145, -0.0445) for y in (-0.042, 0.042)]
+                            + [[-0.0295, s * y, z, r] for s in (1, -1) for y, z, r in ((0.058, -0.183, 0.01), (0.057, -0.203, 0.008),
+                                                                                     (0.055, -0.218, 0.007), (0.053, -0.233, 0.005))])
 ATTACH_N = 16            # pre-allocated spheres of the held object
 
 
@@ -102,10 +108,21 @@ def load_spheres(path: Path = SPHERES_JSON) -> Dict[str, list]:
     return {}
 
 
+def ee_spheres(ee) -> List[List[float]]:
+    """[x, y, z, r] on right_arm_link7 of the end effector: "gripper" (R1 Pro gripper, fingers open), "wuji_hand" /
+    True (Wuji Hand 2.2), None / False (none)"""
+    if not ee:
+        return []
+    if str(ee) == "gripper":
+        return list(load_spheres().get("_gripper_link7") or GRIPPER_SPHERES_FALLBACK)
+    return list(WUJI_SPHERES)
+
+
 def r1pro_robot_cfg(urdf: str, spheres: Optional[Dict[str, list]] = None, lock: Optional[Dict[str, float]] = None,
                     cspace: Optional[List[str]] = None, retract: Optional[Dict[str, float]] = None,
-                    hand: bool = True, sphere_buffer: float = 0.005, torso_limits: bool = False) -> dict:
-    """cuRobo robot config dict of the R1 Pro (right arm + torso planning, everything else locked)"""
+                    hand=True, sphere_buffer: float = 0.005, torso_limits: bool = False) -> dict:
+    """cuRobo robot config dict of the R1 Pro (right arm + torso planning, everything else locked); hand: the end
+    effector's spheres on right_arm_link7 ("gripper", "wuji_hand" / True, or None / False)"""
     cspace = list(cspace or R1_CSPACE)
     asset_root = str(Path(urdf).parent)
     if torso_limits:
@@ -118,7 +135,7 @@ def r1pro_robot_cfg(urdf: str, spheres: Optional[Dict[str, list]] = None, lock: 
     cs = {l: [{"center": s[:3], "radius": s[3]} for s in sph.get(l, [])] for l in coll if l != "attached_object"}
     if hand:
         cs.setdefault("right_arm_link7", [])
-        cs["right_arm_link7"] = cs["right_arm_link7"] + [{"center": s[:3], "radius": s[3]} for s in WUJI_SPHERES]
+        cs["right_arm_link7"] = cs["right_arm_link7"] + [{"center": s[:3], "radius": s[3]} for s in ee_spheres(hand)]
     cs = {k: v for k, v in cs.items() if v}
     coll = [l for l in coll if l in cs or l == "attached_object"]
     # self collision: links within two joints of each other never count (the sphere fits overlap at the joints)

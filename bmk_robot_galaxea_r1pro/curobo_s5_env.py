@@ -444,8 +444,17 @@ def fit_link_spheres(urdf: str) -> Dict[str, list]:
     return out
 
 
-def r1pro_robot_dict(urdf: str, lock: Optional[Dict[str, float]] = None) -> dict:
-    """cuRobo kinematics dict of the R1 Pro + Wuji hand (see the module doc)"""
+def hand_spheres(ee: str = "wuji_hand"):
+    """[(centre, r)] on right_arm_link7 of the end effector: Wuji HAND_SPHERES, or the R1 Pro gripper's (fingers open,
+    curobo_env.ee_spheres: OmniGibson's gripper spheres moved into link7)"""
+    if ee == "gripper":
+        from . import curobo_env as _CE
+        return [(s[:3], s[3]) for s in _CE.ee_spheres("gripper")]
+    return list(HAND_SPHERES)
+
+
+def r1pro_robot_dict(urdf: str, lock: Optional[Dict[str, float]] = None, ee: str = "wuji_hand") -> dict:
+    """cuRobo kinematics dict of the R1 Pro + its end effector (Wuji hand or its own gripper; see the module doc)"""
     import xml.etree.ElementTree as ET
     import yaml
     r1a = yaml.safe_load(open(R1A_YAML))["robot_cfg"]["kinematics"]
@@ -457,7 +466,7 @@ def r1pro_robot_dict(urdf: str, lock: Optional[Dict[str, float]] = None) -> dict
     else:
         spheres = {k: v for k, v in r1a["collision_spheres"].items() if k in links and k not in DROP_LINKS}
     spheres["right_arm_link7"] = list(spheres.get("right_arm_link7", [])) + [{"center": c, "radius": r - SPHERE_BUFFER}
-                                                                             for c, r in HAND_SPHERES]
+                                                                             for c, r in hand_spheres(ee)]
     spheres["attached_object"] = [{"center": [0, 0, 0], "radius": -10.0}] * ATTACH_N
     parent = {j.find("child").get("link"): (j.get("name"), j.find("parent").get("link"), j.get("type"))
               for j in root.findall("joint")}
@@ -526,7 +535,7 @@ def _limit_urdf(urdf: str) -> str:
 
 class R1World:
     def __init__(self, urdf: str, device: str = "cuda:0", mesh_cache: int = 12, n_tri_hint: int = 0,
-                 activation: float = 0.01, mem_fraction: float = 0.2):
+                 activation: float = 0.01, mem_fraction: float = 0.2, ee: str = "wuji_hand"):
         import torch
         from curobo.geom.sdf.world import CollisionCheckerType
         from curobo.geom.types import Mesh, WorldConfig
@@ -542,7 +551,8 @@ class R1World:
         except Exception:  # noqa: BLE001
             pass
         self.ta = TensorDeviceType(device=torch.device(device))
-        self.robot_dict = r1pro_robot_dict(_limit_urdf(urdf))
+        self.ee = ee
+        self.robot_dict = r1pro_robot_dict(_limit_urdf(urdf), ee=ee)
         robot = RobotConfig.from_dict(self.robot_dict, self.ta)
         empty = WorldConfig(mesh=[Mesh(name="dummy", vertices=[[9, 9, 9], [9.01, 9, 9], [9, 9.01, 9]],
                                        faces=[[0, 1, 2]], pose=[0, 0, 0, 1, 0, 0, 0])])

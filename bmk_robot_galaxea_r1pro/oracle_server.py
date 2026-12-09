@@ -74,7 +74,14 @@ def unit(v):
     return v / max(1e-9, np.linalg.norm(v))
 
 
+def _ee() -> str:
+    from bmk_robot_galaxea_r1pro import r1pro as _R1
+    return _R1.EE
+
+
 class Robot:
+    # body-clearance sphere of the hand in right_arm_link7: Wuji palm / R1 Pro gripper body (between flange and fingers)
+    EE_OFF = {"wuji_hand": (-0.02, 0.05, -0.08), "gripper": (-0.0295, 0.0, -0.17)}
     """kinematics of the right arm + torso (URDF) with the tool frame of a grasp type of the active end effector
     (r1pro.set_ee: the R1 Pro gripper, r1pro_gripper.py, or the Wuji hand, r1pro_hand.py)"""
 
@@ -182,7 +189,7 @@ class Robot:
             body.append(((T @ o)[:3], r))
         pen = 0.0
         for l, off, r in (("right_arm_link4", (0, 0, 0), 0.06), ("right_arm_link5", (0, 0, 0), 0.06),
-                          ("right_arm_link6", (0, 0, 0), 0.06), ("right_arm_link7", (-0.02, 0.05, -0.08), 0.07)):
+                          ("right_arm_link6", (0, 0, 0), 0.06), ("right_arm_link7", self.EE_OFF[_ee()], 0.07)):
             p = (ch.link_pose(q, l) @ np.array([*off, 1.0]))[:3]
             for c, rb in body:
                 pen += max(0.0, rb + r - float(np.linalg.norm(p - c)))
@@ -1337,10 +1344,6 @@ def start_planner(plan, log_path):
     if os.environ.get("ORACLE_CUROBO", "1") == "0":
         print("[ORACLE] cuRobo off (ORACLE_CUROBO=0)", flush=True)
         return None
-    if (plan.get("end_effector") or "wuji_hand") == "gripper" and os.environ.get("ORACLE_CUROBO_GRIPPER", "0") != "1":
-        # the cuRobo robot model (curobo_env) carries the Wuji hand spheres; the gripper runs the per-point IK paths
-        print("[ORACLE] cuRobo off for the R1 Pro gripper (ORACLE_CUROBO_GRIPPER=1 to try it)", flush=True)
-        return None
     try:
         from bmk_robot_galaxea_r1pro.curobo_env import default_curobo_python
         from bmk_robot_galaxea_r1pro.curobo_planner import PlannerClient
@@ -1362,7 +1365,8 @@ def start_planner(plan, log_path):
         # 4 of 8 layouts with the narrow range: pre-place / place IK failed)
         g = next((s_ for s_ in plan.get("sites", []) if s_.get("key") == "grasp"), {})
         tl = g.get("ceiling_z") is not None
-        return PlannerClient(py, urdf, usd, gpu=os.environ.get("CUROBO_GPU"), log_path=lp, torso_limits=tl)
+        return PlannerClient(py, urdf, usd, gpu=os.environ.get("CUROBO_GPU"), log_path=lp, torso_limits=tl,
+                             ee=plan.get("end_effector") or "wuji_hand")      # plans before 12-08 evening: Wuji
     except Exception as e:   # noqa: BLE001
         print(f"[ORACLE] cuRobo planner not started: {type(e).__name__}: {e}", flush=True)
         return None

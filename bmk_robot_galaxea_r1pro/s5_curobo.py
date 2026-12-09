@@ -3,7 +3,8 @@ any simulation when the reference solution's arm motion cannot be planned / is n
 (RoboCasa / BEHAVIOR style sample-and-reject).
 
 Per layout (bmk_robot_galaxea_r1pro/curobo_s5_env.py world: background colliders + the cart / layout objects as meshes, in the stance's
-base frame; robot: R1 Pro torso 1-3 + right arm + Wuji hand spheres, held object as spheres on link7):
+base frame; robot: R1 Pro torso 1-3 + right arm + the end effector's spheres (Wuji hand or its own gripper, from
+plan end_effector), held object as spheres on link7):
   1. kinematic replay of bmkgen/oracle_server_r1pro.Oracle against a perfect runner (joints / base reach their
      commands, the object follows the hand from the close to the release): every commanded configuration with its
      phase, base pose and the held-object state; the key poses pre-grasp, grasp, lift, carry, pre-place, place
@@ -78,8 +79,12 @@ class Replay:
 
     def __init__(self, plan: dict, truth: Dict[str, list]):
         from bmk_robot_galaxea_r1pro.oracle_server import Oracle, Robot
-        from bmk_robot_galaxea_r1pro import r1pro_hand as H
+        from bmk_robot_galaxea_r1pro import r1pro as R1
+        self.ee = R1.set_ee(plan.get("end_effector") or "wuji_hand")      # plans before 12-08 evening: Wuji
+        H = R1.hand_module()                    # r1pro_gripper (R1 Pro gripper) | r1pro_hand (Wuji)
         self.H = H
+        self.hand_joints = set(H.TYPES["power"]["open"]) | set(H.TYPES["power"]["closed"])
+        self.grip_joint = H.GRIP_JOINT
         self.o = Oracle(plan, None)
         self.logs = []
         self.o.log = lambda m, **k: self.logs.append(m)
@@ -105,6 +110,13 @@ class Replay:
         return {"joint_names": list(self.q), "q": list(self.q.values()), "base_pose": list(self.base),
                 "base_link_pose": [self.base[0], self.base[1], 0.0] + quat_wxyz_yaw(yaw),
                 "truth": {"objects": self.truth}, "t": self.t}
+
+    def _closure(self) -> float:
+        """0 open .. 1 closed of the grip joint of the active grasp type (Wuji index MCP flexion / gripper finger 1)"""
+        t = self.H.TYPES[self.o.gt]
+        o, c = float(t["open"].get(self.grip_joint, 0.0)), float(t["closed"].get(self.grip_joint, 0.0))
+        q = float(self.q.get(self.grip_joint, o))
+        return (q - o) / (c - o) if abs(c - o) > 1e-9 else 0.0
 
     def _tool(self):
         gt = getattr(self.o, "gt", None) or "power"
@@ -133,7 +145,7 @@ class Replay:
                 continue
             names = a.get("joint_names") or []
             rows = a.get("q") or []
-            is_hand = any(n.startswith("r_") for n in names)
+            is_hand = any(n in self.hand_joints for n in names)
             for i, r in enumerate(rows):
                 self.q.update({n: float(v) for n, v in zip(names, r)})
                 if not is_hand and (i % SUB == 0 or i == len(rows) - 1):
@@ -141,8 +153,7 @@ class Replay:
                     self._rec(phase, "arm")
             self.t += len(rows) / 30.0
             if is_hand:
-                closed = self.q.get("r_index_finger_mcp_flex", 0) > 0.8 * self.H.TYPES[self.o.gt]["closed"]["r_index_finger_mcp_flex"] \
-                    if getattr(self.o, "gt", None) else False
+                closed = self._closure() > 0.8 if getattr(self.o, "gt", None) else False
                 if phase == "grasp_in" and closed and self.held is None and self.obj:
                     self.held = np.linalg.inv(self._tool()) @ T_from7(self.truth[self.obj])
                     self._rec(phase, "close")
@@ -171,11 +182,15 @@ _ROB = None
 
 
 def _robot():
+    """one Robot per end effector (its hand module / tool frames follow r1pro.EE, set by Replay)"""
     global _ROB
+    from bmk_robot_galaxea_r1pro import r1pro as R1
     if _ROB is None:
+        _ROB = {}
+    if R1.EE not in _ROB:
         from bmk_robot_galaxea_r1pro.oracle_server import Robot
-        _ROB = Robot()
-    return _ROB
+        _ROB[R1.EE] = Robot()
+    return _ROB[R1.EE]
 
 
 def key_configs(rec: List[dict]):
@@ -211,13 +226,16 @@ class Checker:
         self.urdf, self.bg_usd, self.path_map = urdf, bg_usd, path_map
         self.W = self.scene = None
 
-    def _ensure(self):
-        """cuRobo + the scene, built on the first check that needs them (mode replay never does)"""
+    def _ensure(self, ee: str = "wuji_hand"):
+        """cuRobo + the scene, built on the first check that needs them (mode replay never does); the robot model
+        carries the end effector's spheres (a check with another end effector rebuilds it)"""
+        if self.W is not None and getattr(self.W, "ee", "wuji_hand") != ee:
+            self.W = None
         if self.W is None:
             t0 = time.time()
             self.scene = self.CE.SceneMeshes(self.bg_usd, self.path_map)
             self.scene.occupancy(VOXEL_M)
-            self.W = self.CE.R1World(self.urdf)
+            self.W = self.CE.R1World(self.urdf, ee=ee)
             self.log(f"[s5_curobo] scene {self.scene.n_tri} tris, cuRobo ready ({time.time() - t0:.0f} s)")
 
     def check(self, plan: dict, objects: List[dict], mode: str = "both") -> dict:
@@ -252,7 +270,7 @@ class Checker:
                 return out
         if mode == "replay":
             return out
-        self._ensure()
+        self._ensure(rp.ee)
         keys = key_configs(rec)
         miss = [k for k in ("pre", "grasp", "lift", "carry", "ppre", "place") if k not in keys]
         if miss:

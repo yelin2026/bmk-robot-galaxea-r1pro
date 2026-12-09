@@ -165,8 +165,8 @@ class GalaxeaR1Pro(RobotPlugin):
         replayed phases (they reject successful layouts too). 12-08: PLC-1 28 -> 50 %, PLC-2 36 -> 55 %, GRS-3 29 -> 67 %
         reference-solution success, 0/21 good layouts rejected. Worker log <out>/s5_curobo_worker.log; a worker failure
         never rejects. None = keep, else the failed plan check to store"""
-        if not w.cfg.get("curobo_prefilter") or getattr(w, "plan_model", "g2") != "r1pro" or R1.EE == "gripper":
-            return None                       # the cuRobo model has the Wuji spheres: no prefilter for the gripper
+        if not w.cfg.get("curobo_prefilter") or getattr(w, "plan_model", "g2") != "r1pro":
+            return None
         d = ((L.checks or {}).get("plan") or {}).get("detail") or {}
         if d.get("kind") == "nav" or not d.get("torso_grasp"):
             return None
