@@ -385,7 +385,11 @@ class SceneGeom:
 
 
 def default_curobo_python() -> Optional[str]:
-    """the cuRobo venv: env CUROBO_PYTHON, else create_bmk's site paths.curobo_python (sites/*.yaml)"""
+    """the cuRobo venv: env CUROBO_PYTHON, the sim hosts' $SIM/venvs/curobo_r1 (SIM = sim root, set by the episode
+    scripts), else create_bmk's site paths.curobo_python (sites/*.yaml; a workstation path)"""
+    sim = os.environ.get("SIM")
+    if sim and os.path.exists(os.path.join(sim, "venvs/curobo_r1/bin/python")) and not os.environ.get("CUROBO_PYTHON"):
+        return os.path.join(sim, "venvs/curobo_r1/bin/python")
     site = None
     try:
         from bmkgen import sitecfg
