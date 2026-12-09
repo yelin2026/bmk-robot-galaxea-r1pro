@@ -117,7 +117,7 @@ def launch_and_wait(job, host, gpu, port, video):
     W = job.W
     man = m(job.ctx.out / "manifest_r1pro.json")
     max_s = round(job.e["t_max_steps"] / job.e["control_hz"])
-    env = f"EVAL_CODE={EVAL_CODE} BMKGEN_CODE={BMKGEN_CODE} VIDEO={video} MAP_FROM={MAP_FROM} MAP_TO={MAP_TO}"
+    env = f"SIM={SIM} EVAL_CODE={EVAL_CODE} BMKGEN_CODE={BMKGEN_CODE} VIDEO={video} MAP_FROM={MAP_FROM} MAP_TO={MAP_TO}"
     for k, v in (job.ctx.p.raw.get("r1_episode_env") or {}).items():
         env += f" {k}={shlex.quote(str(v))}"
     # 12-08 (opt-retarget): the trailing & put the whole && chain in a background subshell that kept the ssh stdout
