@@ -35,6 +35,7 @@ PRE_UP, LIFT, PLACE_PRE, PLACE_ABOVE, UP = 0.05, 0.12, 0.10, 0.015, 0.10
 STEP_M = 0.01                     # straight segments: IK every STEP_M
 CTRL_HZ = 30.0
 SPEED = {"arm": 0.9, "straight": 0.12}       # rad/s of the largest joint move, m/s of straight tool moves
+STRAIGHT_REL_TOL = 0.03  # m: worst IK error accepted for the straight retreat / up after a release (cuRobo place in)
 RETREAT = 0.10          # m back along the approach after a side release (before going up)
 CLOSE_S, RELEASE_S, HOLD_S = 1.2, 0.8, 0.5
 NAV_TOL = (0.03, 3.0)             # m, deg: base within this of a waypoint goes on
@@ -1138,17 +1139,23 @@ class Oracle(RegraspMixin):
         side_rel = abs(float(Tt_des[:3, 1][2])) < 0.7
         out.append(self.hand(self.gt, "pre" if side_rel else "open", RELEASE_S))
         q_from, T_from = rd[1], Tt_des
+        w0 = 0.0
         if side_rel:
             appr = Tt_des[:3, 1]
             Tt_back = Tt_des.copy()
             Tt_back[:3, 3] -= RETREAT * unit(np.array([appr[0], appr[1], 0.0]))
-            Lb = self.l7(Tbi @ Tt_back)
-            rb = self.cu_seg(obs, "retreat", q_from, {"T": Lb}, constraint=self.lin_axis(Ld, Lb),
-                             disable=["right_arm_link7"], exclude=obj, attach=None, dist=RETREAT, check_start=False)
-            if rb is None:
-                q1, w0 = self.straight(obs, self.gt, Tbi @ Tt_des, Tbi @ Tt_back, q_from)
-                rb = (self.emit_path([{k: q[k] for k in self.rob.arm} for q in q1], RETREAT), q1[-1]) \
-                    if q1 and w0 < 0.01 else None
+            # after the release: the per-point straight retreat first, cuRobo only when it is not reachable. 12-09 PLC-2
+            # (cuRobo + re-grasp 3/8 vs per-point 8/8): the cuRobo retreat (hand spheres off, the released can next to
+            # the fingers) dragged the can 7-8 cm (L2/L5), off the shelf (L13) or into the slot neighbour (L9/L10);
+            # the straight retreat moves it 2-3 cm
+            q1, w0 = self.straight(obs, self.gt, Tbi @ Tt_des, Tbi @ Tt_back, q_from)
+            # (a 1-3 cm bend is fine here; L10: worst 1.5 cm from the cuRobo place-down joints, the fallback swept CanC)
+            rb = (self.emit_path([{k: q[k] for k in self.rob.arm} for q in q1], RETREAT), q1[-1]) \
+                if q1 and w0 < STRAIGHT_REL_TOL else None
+            if rb is None:   # hand spheres on: the slot neighbours are next to the fingers (the released can is excluded)
+                Lb = self.l7(Tbi @ Tt_back)
+                rb = self.cu_seg(obs, "retreat", q_from, {"T": Lb}, constraint=self.lin_axis(Ld, Lb),
+                                 exclude=obj, attach=None, dist=RETREAT, check_start=False)
             if rb is not None:
                 out.append(rb[0])
                 q_from, T_from = rb[1], Tt_back
@@ -1156,19 +1163,24 @@ class Oracle(RegraspMixin):
         Tt_up[2, 3] += UP
         if not side_rel:
             out.append(self.hand(self.gt, "open", 0.5))
-        Lf, Lu = self.l7(Tbi @ T_from), self.l7(Tbi @ Tt_up)
-        ru = self.cu_seg(obs, "up", q_from, {"T": Lu}, constraint=self.lin_axis(Lf, Lu), disable=["right_arm_link7"],
-                         exclude=obj, attach=None, dist=UP * (1.0 if side_rel else 3.0), check_start=False)
+        # up: per-point straight first as well (same reason), cuRobo when it is not reachable
+        q2, w2 = self.straight(obs, self.gt, Tbi @ T_from, Tbi @ Tt_up, q_from)
+        ru = (self.emit_path([{k: q[k] for k in self.rob.arm} for q in q2], UP * (1.0 if side_rel else 3.0)),
+              q2[-1]) if q2 and w2 < STRAIGHT_REL_TOL else None
         if ru is None:
-            q2, w2 = self.straight(obs, self.gt, Tbi @ T_from, Tbi @ Tt_up, q_from)
+            Lf, Lu = self.l7(Tbi @ T_from), self.l7(Tbi @ Tt_up)
+            ru = self.cu_seg(obs, "up", q_from, {"T": Lu}, constraint=self.lin_axis(Lf, Lu),
+                             exclude=obj, attach=None, dist=UP * (1.0 if side_rel else 3.0), check_start=False)
+        if ru is None:
             ru = (self.emit_path([{k: q[k] for k in self.rob.arm} for q in q2], UP * (1.0 if side_rel else 3.0)),
-                  q2[-1] if q2 else q_from)
-        out.append(ru[0])
+                  q2[-1]) if q2 else (None, q_from)
+        if ru[0] is not None:
+            out.append(ru[0])
         home = {k: v for k, v in self.home.items() if k in self.rob.arm + self.rob.torso}
         # the world snapshot still has the released object where it was held: leave it out
         rh = self.cu_seg(obs, "home", ru[1], {"q": home}, attach=None, exclude=obj, check_start=False)
         out.append(rh[0] if rh is not None else self.emit_joints(home))
-        self.log("place in: cuRobo")
+        self.log(f"place in: cuRobo down, retreat / up straight (worst {w0 if side_rel else 0.0:.4f} / {w2:.4f} m)")
         return out
 
     def do_place_in(self, obs):

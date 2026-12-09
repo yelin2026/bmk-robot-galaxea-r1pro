@@ -102,10 +102,15 @@ def read_result(host, W):
           "o['regrasp_events']=[(e.get('stage'),e.get('reason'),e.get('action')) for e in s.get('events') or []]\nexcept Exception: pass\n"
           "print(json.dumps(o))")
     rc, out = sh(host, f"/usr/bin/python3.12 -c {shlex.quote(py)} {shlex.quote(W)}", timeout=120)
-    try:
-        return json.loads(out.strip().splitlines()[-1])
-    except Exception:  # noqa: BLE001
-        return {"end_reason": "no_result", "read_error": out[-300:]}
+    # the JSON line is not always the last one: sh() appends ssh stderr (12-09 PLC-2 L10: ControlMaster notices
+    # "mux_client_request_session ... disabling multiplexing" after it -> a judged knock_over was read as no_result)
+    for line in reversed(out.strip().splitlines()):
+        if line.startswith("{"):
+            try:
+                return json.loads(line)
+            except Exception:  # noqa: BLE001
+                continue
+    return {"end_reason": "no_result", "read_error": out[-300:]}
 
 
 class Job:
@@ -156,7 +161,8 @@ def bmk_cli(*args):
     inner = (f"export PYTHONPATH=\"$PYTHONPATH:{EVAL_CODE}:{BMKGEN_CODE}\"; cd {EVAL_CODE} && "
              f"python3 -m bmkgen.bmk_ext {' '.join(shlex.quote(str(x)) for x in args)}")
     rc, out = sh(CLI_HOST, f"{SIM}/bin/geniesim-host-env.sh bash -c {shlex.quote(inner)}; echo RC=$?", timeout=300)
-    ok = "RC=0" in out.strip().splitlines()[-1] if out.strip() else False
+    rcs = [l.strip() for l in out.splitlines() if l.strip().startswith("RC=")]   # ssh stderr may follow it
+    ok = bool(rcs) and rcs[-1] == "RC=0"
     return {"ok": ok, "out": out[-1200:]}
 
 
