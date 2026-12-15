@@ -34,6 +34,7 @@ W_HELD = 45.0                        # deg/s wrist turn with an object
 CLOSE_S, OPEN_S, WAIT_S = 1.2, 0.8, 0.4
 ABOVE_M = 0.008                      # released this far above the support
 NAV_V, NAV_V_HELD, NAV_W, NAV_W_HELD = 0.5, 0.2, 60.0, 25.0
+HOME_AFTER_M = 0.5                   # the arm goes back to the start posture after the base has left the last spot
 OK_ERR_M, OK_JUMP = 0.008, 0.25
 SEEDS = [[0.7, -1.4, -0.9, 0.0], [0.45, -0.4, 0.0, 0.0], [1.025, -1.45, -0.47, 0.0], [0.3, -0.6, -0.3, 0.0]]
 
@@ -245,6 +246,7 @@ def make_oracle(Oracle):
 
     class ChainOracle(Oracle):
         gen = None
+        home = None
 
         def rows(self, qs, dur):
             keys = sorted(qs[0])
@@ -281,9 +283,27 @@ def make_oracle(Oracle):
                     break
                 rows = self.base_rows(obs, stance, route if k == 0 else None, NAV_V_HELD if held else NAV_V,
                                       NAV_W_HELD if held else NAV_W)
-                obs = yield {"base": rows + [rows[-1]] * int(0.6 * CTRL_HZ)}
+                act = {"base": rows + [rows[-1]] * int(0.6 * CTRL_HZ)}
+                if self.home:
+                    wait = next((i for i, r in enumerate(rows) if math.hypot(r[0] - b[0], r[1] - b[1]) > HOME_AFTER_M), len(rows))
+                    act.update(joint_names=self.home["joint_names"], q=[self.home["hold"]] * wait + self.home["q"])
+                    self.home = None
+                obs = yield act
             self.log(f"drive: at {np.round(obs['base_pose'], 3).tolist()} for {np.round(stance, 3).tolist()}")
             return obs
+
+        def home_rows(self, q_ready, n):
+            """arm rows back to the start posture, played by the next drive once the base is HOME_AFTER_M away (12-15:
+            done on the spot, the empty hand turned 90 deg 1 cm above the bottle it had just set down and looked as if it
+            twisted it)"""
+            keys = self.path.keys
+            q0 = [self.qcmd[k] for k in keys]
+            out = []
+            for a in (self.move(tool(READY, down(JAW0)), V_FREE, n + ":home"), self.emit_joints(q_ready, speed=0.7, min_s=0.5)):
+                c = {k: j for j, k in enumerate(a["joint_names"])}
+                out += [[r[c[k]] if k in c else self.qcmd[k] for k in keys] for r in a["q"]]
+            self.path.q = dict(self.rob.q_rest, **q_ready)
+            return {"joint_names": list(keys), "q": out, "hold": q0}
 
         def tool_b(self, obs):
             return self.rob.fk("power", dict(self.rob.q_rest, **{k: v for k, v in self.qnow(obs).items()
@@ -360,11 +380,8 @@ def make_oracle(Oracle):
                 obs = yield self.move(tool(READY, down(yw)), V_FREE, n + ":back")
                 if leg.get("leave"):                  # straight back out before anything turns
                     obs = yield from self.drive(obs, leg["leave"], None, False)
-                if i + 1 < len(legs):                 # every leg starts from the same posture
-                    self.phase = n + ":home"
-                    obs = yield self.move(tool(READY, down(JAW0)), V_FREE, n + ":home")
-                    obs = yield self.emit_joints(q_ready, speed=0.7, min_s=0.5)
-                    self.path.q = dict(self.rob.q_rest, **q_ready)
+                if i + 1 < len(legs):                 # every leg starts from the same posture: on the way to it
+                    self.home = self.home_rows(q_ready, n)
             self.phase = "done"
             self.log("chain finished")
 
