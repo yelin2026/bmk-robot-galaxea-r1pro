@@ -164,6 +164,28 @@ def init_deg() -> Dict[str, float]:
     return R1.deg(R1.init_joints())
 
 
+def bolt_down(stage, k: int, body: str, T, obj: str, art: bool) -> None:
+    """fix the root link `body` of object `obj` to the world at pose T. An articulation gets a real fixed base: the fixed
+    joint carries the ArticulationRootAPI instead of the body. (12-15: with the API left on the body the joint is an outside
+    constraint of a floating articulation, and the microwave jumped 0.36 deg / 1.1 mm for one step when the hand met its door.)"""
+    from pxr import Gf, Sdf, UsdPhysics
+    j = UsdPhysics.FixedJoint.Define(stage, f"{obj}/BmkBolt_{k}" if art else f"/World/BmkBolt_{k}")
+    j.CreateBody1Rel().SetTargets([Sdf.Path(body)])
+    j.CreateLocalPos0Attr(Gf.Vec3f(T.ExtractTranslation()))
+    j.CreateLocalRot0Attr(Gf.Quatf(T.ExtractRotationQuat()))
+    j.CreateLocalPos1Attr(Gf.Vec3f(0))
+    j.CreateLocalRot1Attr(Gf.Quatf(1))
+    if not art:
+        return
+    UsdPhysics.ArticulationRootAPI.Apply(j.GetPrim())
+    j.GetPrim().AddAppliedSchema("PhysxArticulationAPI")
+    for n, v in (("solverPositionIterationCount", 32), ("solverVelocityIterationCount", 4)):
+        j.GetPrim().CreateAttribute("physxArticulation:" + n, Sdf.ValueTypeNames.Int).Set(v)
+    ops = Sdf.TokenListOp()
+    ops.deletedItems = ["PhysicsArticulationRootAPI", "PhysxArticulationAPI"]
+    stage.OverridePrim(body).SetMetadata("apiSchemas", ops)
+
+
 def write_task_usd(f: Path, objects_layer: str, background_ctr: str, robot_usd_ctr: str, start, task_info: dict,
                    init: Dict[str, float], layout_json: dict, bolted=()) -> Path:
     from pxr import Gf, Sdf, Usd, UsdGeom
@@ -187,15 +209,8 @@ def write_task_usd(f: Path, objects_layer: str, background_ctr: str, robot_usd_c
     robot.AddTransformOp(opSuffix="pose").Set(pose)
     robot.GetPrim().SetCustomDataByKey("r1pro", {"start": [x, y, yaw], "base_joints": json.dumps(R1.BASE_JOINTS),
                                                  "note": "base on the virtual joints, relative to this Xform"})
-    for k, (body, T) in enumerate(bolted):       # appliances bolted down (layout.params.fixed_prims): world -> root link
-        from pxr import UsdPhysics
-        j = UsdPhysics.FixedJoint.Define(stage, f"/World/BmkBolt_{k}")
-        j.CreateBody1Rel().SetTargets([Sdf.Path(body)])
-        t, q = T.ExtractTranslation(), T.ExtractRotationQuat()
-        j.CreateLocalPos0Attr(Gf.Vec3f(t))
-        j.CreateLocalRot0Attr(Gf.Quatf(q))
-        j.CreateLocalPos1Attr(Gf.Vec3f(0))
-        j.CreateLocalRot1Attr(Gf.Quatf(1))
+    for k, (body, T, obj, art) in enumerate(bolted):       # appliances bolted down (layout.params.fixed_prims)
+        bolt_down(stage, k, body, T, obj, art)
     layer.customLayerData = {"init_joint_positions_deg": init, "layout_json": json.dumps(layout_json, ensure_ascii=False),
                              "robot": "r1pro_" + ("gripper" if R1.EE == "gripper" else "wuji"), "source": "generative-sim-bmk bmk_robot_galaxea_r1pro/r1pro_task.py"}
     layer.Save()
@@ -223,7 +238,8 @@ def build_layout(ctx, task: TaskSpec, layout: Layout, scene: SceneMeta, assets: 
             if rl:
                 Tl = Gf.Matrix4d().SetRotate(Gf.Quatd(*rl["quat_wxyz"])) * Gf.Matrix4d().SetTranslate(Gf.Vec3d(*rl["pos"]))
                 To = Gf.Matrix4d().SetRotate(Gf.Rotation(Gf.Vec3d(0, 0, 1), float(pl.yaw_deg))) * Gf.Matrix4d().SetTranslate(Gf.Vec3d(*map(float, pl.xyz)))
-                bolted.append((f"/World/Objects/{GT.obj_name(pl.prim)}" + ("" if rl["path"] in (".", "") else "/" + rl["path"]), Tl * To))
+                root = f"/World/Objects/{GT.obj_name(pl.prim)}"
+                bolted.append((root + ("" if rl["path"] in (".", "") else "/" + rl["path"]), Tl * To, root, not rl["kinematic"]))
         phys = (layout.params.get("physics") or {}).get(GT.obj_name(pl.prim))
         if phys:
             objs[-1]["physics"] = dict(phys)

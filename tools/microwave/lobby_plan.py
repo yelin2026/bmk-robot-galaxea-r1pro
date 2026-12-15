@@ -68,6 +68,16 @@ def shut_table(wd, r, yf, cam, ths=np.arange(100, -.1, -5)):
 _L7T = np.array([[-1.0, 0, 0], [0, 1.0, 0], [0, 0, -1.0]])
 
 
+HEAD = [float(v) for v in os.environ["HEAD_VIEW"].split(",")] if os.environ.get("HEAD_VIEW") else None      # max azimuth, max elevation (deg) of the microwave front in the head camera
+from scipy.spatial.transform import Rotation as _Ro
+ZED = np.eye(4); ZED[:3, :3] = _Ro.from_euler("xyz", (-1.9199, 0, -1.5708)).as_matrix(); ZED[:3, 3] = (.065511, .060003, .47598)      # zed_joint of the URDF
+def head_view(ch, Q, Ti, full=False):
+    """(azimuth, elevation) deg of the middle of the microwave front in the head camera (zed_link: optical frame, no neck)"""
+    fr, _ = ch.fk_frames(Q); i, Tf = ch.link_frame_index("torso_link4"); C = fr[:, i] @ Tf @ ZED; p = np.array([t @ [0, 0, TOP + .13, 1.0] for t in Ti])[:, :3] - C[:, :3, 3]; v = np.einsum("nji,nj->ni", C[:, :3, :3], p)
+    az, el = np.degrees(np.arctan2(v[:, 0], v[:, 2])), np.degrees(np.arctan2(v[:, 1], v[:, 2])); n = list(ch.names); pt = np.degrees(Q[:, [n.index(f"torso_joint{k}") for k in (1, 2, 3)]].sum(1))      # pt: torso pitch, < 0 = bent forward
+    return (az, el, pt) if full else (az, el + 1000. * ((pt < -HEAD[2]) | (pt > HEAD[3])) if HEAD and len(HEAD) > 2 else el)
+
+
 def search(wd, ws, stances, seeds=None, cams=(1, -1), n_check=40, verbose=1, stop=.03, max_jump=.22, cup_spot=None):
     R1.set_ee("gripper"); sv = RR.Solver(M.URDF); ch = sv.ch; D = SP.dense(ws); t0 = time.time(); I4 = np.eye(4)
     seeds = sv.seeds if seeds is None else np.r_[seeds, sv.seeds]
@@ -75,11 +85,13 @@ def search(wd, ws, stances, seeds=None, cams=(1, -1), n_check=40, verbose=1, sto
     targ = lambda i: np.array([Ti[si] @ SP.tool_T(D[i], I4, TOP, c) for si, c, k in rows])
     T = targ(0); Q, pe, re, _ = ch.solve_batch(T[:, :3, 3], T[:, :3, :3], seeds[[r[2] for r in rows]], sv.active, sv.lo, sv.hi, "pose", [], sv.q_rest, sv.P)
     ok = (pe < .003) & (re < .03); rows = [r for r, o in zip(rows, ok) if o]; Q = Q[ok]
+    if HEAD and len(Q): az, el = head_view(ch, Q, [Ti[r[0]] for r in rows]); k_ = (np.abs(az) < HEAD[0]) & (np.abs(el) < HEAD[1]); print("[search] starts with the microwave in the head camera", int(k_.sum()), "of", len(k_), flush=True); rows = [r for r, o in zip(rows, k_) if o]; Q = Q[k_]
     if not len(Q): return None
     _, u = np.unique(np.c_[[r[0] for r in rows], [r[1] for r in rows], np.round(Q, 1)], axis=0, return_index=True); rows = [rows[i] for i in u]; Q = Q[u]; n0 = len(Q); H, jump, err = [Q], np.zeros(len(Q)), np.zeros(len(Q))
     for i in range(1, len(D)):
         T = targ(i); Qn, pe, re, _ = ch.solve_batch(T[:, :3, 3], T[:, :3, :3], Q, sv.active, sv.lo, sv.hi, "pose", [], sv.q_rest, sv.P)
         jump = np.maximum(jump, np.abs(Qn - Q).max(1)); err = np.maximum(err, pe + .1 * re); H.append(Qn); Q = Qn; g = (jump < max_jump) & (err < .006)
+        if HEAD: az, el = head_view(ch, Q, [Ti[r[0]] for r in rows]); g &= (np.abs(az) < HEAD[0]) & (np.abs(el) < HEAD[1])
         if not g.any(): print(f"[search] {n0} starts, none past {D[i]['name']} ({i}/{len(D)}) {time.time()-t0:.0f}s", flush=True); return None
         rows = [r for r, o in zip(rows, g) if o]; Q = Q[g]; jump = jump[g]; err = err[g]; H = [h[g] for h in H]
     print(f"[search] {n0} starts -> {len(rows)} whole paths ({len(D)} points) {time.time()-t0:.0f}s stances {sorted({tuple(np.round(stances[r[0]],2).tolist()) for r in rows})[:12]}", flush=True)
@@ -114,11 +126,11 @@ if __name__ == "__main__":
     ap.add_argument("--cup", type=float, nargs=2, default=[-.02, .035]); ap.add_argument("--spot", type=float, nargs=2, default=[3.77, .16], help="u v"); ap.add_argument("--close", type=float, nargs=2, help="r yaw-factor"); a = ap.parse_args()
     g = SP.MODELS[a.model]; wd = LWorld(a.mw_v, g); spot = [a.spot[1] - a.mw_v, MU - a.spot[0]]; xm = min(-.72, -a.mw_v - .30); R = {}
     ST = [(x, y, w) for x in (xm, xm - .08, xm - .16) for y in (.12, .20, .28) for w in (0, 10, 20)]
-    ST = base_ok(wd, [(x, y, w) for x in np.round(np.arange(-.68, -.97, -.04), 2) for y in (.04, .12, .20, .28) for w in (-10, 0, 10, 20)], .06); print("open stances with a free base", len(ST))
+    ST = base_ok(wd, [(x, y, w) for x in np.round(np.arange(-.68, -.97, -.04), 2) for y in ((-.12, -.04, .04, .12, .20, .28) if HEAD else (.04, .12, .20, .28)) for w in ((-40, -30, -20, -10, 0, 10, 20) if HEAD else (-10, 0, 10, 20))], .06); print("open stances with a free base", len(ST))
     if a.what in ("split", "open"): R["open_cup"] = search(wd, SP.open_part(a.alpha, g) + SP.cup_part(a.cup, spot, g), ST, cup_spot=spot, n_check=30, stop=.025)
     if a.what in ("split", "close"):
         STc = [(x, y, w) for x in (xm, xm - .12, xm - .24) for y in (-.1, .1, .3, .5) for w in (0, 20, -20)]
-        STc = base_ok(wd, [(x, y, w) for x in (-.80, -.88, -.96, -1.04) for y in (.0, .1, .2, .3, .4, .5) for w in (0, 20, -20)], .08); print("close stances with a free base", len(STc))
+        STc = base_ok(wd, [(x, y, w) for x in np.arange(-.72, -1.05, -.04 if HEAD else -.08) for y in (np.arange(-.2, .61, .1)) for w in (0, 20, -20, *((10, -10, -30) if HEAD else ()))], .08); print("close stances with a free base", len(STc))
         for r, yf in ([a.close] if a.close else [(r, y) for r in (.18, .24, .30) for y in (0.0, .35, .7)]):
             for cam in (1, -1):
                 sh = shut_table(wd, r, yf, cam); b = search(wd, SP.close_part(sh, g), STc, cams=(cam,), cup_spot=spot, n_check=12, stop=.02)

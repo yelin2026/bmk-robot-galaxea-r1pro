@@ -61,7 +61,7 @@ def run(env, mode, n_keep=10):
     seeds = sv.seeds[[r[5] for r in R]]; Ti = np.array([np.linalg.inv(M._T(r[0])) for r in R]); Rw = np.array([tool_R(mode, math.radians(r[0][2] + r[4]), r[3]) for r in R]); tg = np.array([r[1] for r in R]); zt = env.top + GRASP_Z + .008
     def pose(i, idx):                                                 # path from the table up: over it, then back to the carry height next to the body
         n = len(idx); T = np.zeros((n, 4, 4)); T[:, 3, 3] = 1; T[:, :3, :3] = Rw[idx]; T[:, :2, 3] = tg[idx]; T[:, 2, 3] = zt + i * .015; T = Ti[idx] @ T; return T
-    idx = np.arange(len(R)); Q = None; H = []; ok = np.ones(len(R), bool); N = 45       # up to 0.66 m above the table spot
+    idx = np.arange(len(R)); Q = None; H = []; ok = np.ones(len(R), bool); N = max(10, min(45, math.ceil((1.25 - zt) / .015)))       # up to the carry height
     for i in range(N):
         T = pose(i, idx); Qn, pe, re, _ = ch.solve_batch(T[:, :3, 3], T[:, :3, :3], seeds if i == 0 else Q, sv.active, sv.lo, sv.hi, "pose", [], sv.q_rest, sv.P)
         g = (pe < .004) & (re < .04)
@@ -72,7 +72,7 @@ def run(env, mode, n_keep=10):
     o = np.random.default_rng(0).permutation(len(idx))[:500]; out = []
     for j in o:
         r = R[idx[j]]; Tb = M._T(r[0]); w = (9., "", 0)
-        for i in (0, 2, 5, 9, 15, 25, 40):
+        for i in [i for i in (0, 2, 5, 9, 15, 25, 40) if i < N]:
             c = env.clear(ch, H[i][j], Tb)
             if c[0] < w[0]: w = (*c, i)
             if w[0] < .012: break

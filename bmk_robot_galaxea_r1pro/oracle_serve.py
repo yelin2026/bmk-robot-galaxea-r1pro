@@ -150,8 +150,8 @@ def make_oracle(Oracle):
             obs = yield from self.go(obs, rt["hub>close"])
             obs = yield from self.follow(obs, SP.close_part(s["close"]["shut"]), s["close"]["cam"], s["close"]["q0"])
             self.phase = "to_cup"
+            obs = yield self.emit_joints(q_ready, speed=.7, min_s=1.0)      # the hand comes in first: driving off with it out scrapes the door
             obs = yield from self.go(obs, rt["close>hub"])
-            obs = yield self.emit_joints(q_ready, speed=.7, min_s=1.0)
             if skip == "carry":
                 self.log("negative control: the cup stays on the counter")
                 return
