@@ -28,6 +28,7 @@ MANIFEST = "manifest_r1pro.json"
 TASK_DIR = "r1pro_tasks"
 ASSETS_CTR = "/geniesim_assets"
 PLAN_TEMPLATES = ("pick_place", "place_on", "place_slot", "shelf_to_cart", "cart_to_surface")
+CHAIN_TEMPLATES = ("tidy_chain",)      # several pick-and-place legs with given grasp points: oracle_chain.py
 NAV_TEMPLATES = ("nav_point", "nav_goto", "nav_avoid")
 GRASP_MARGIN_M = 0.0        # r1pro_hand limits are object widths already (s3 adds rules.GRASP_MARGIN_M for s1)
 
@@ -71,6 +72,19 @@ def plan(task: TaskSpec, layout: Layout, assets: Dict[str, AssetMeta], scene: Op
             out["error"] = "navigation layout without a goal stance"
             return out
         out.update(kind="nav", sites=[{"key": "goal", "stance": [float(v) for v in goal]}])
+        return out
+    if task.template in CHAIN_TEMPLATES:
+        ch = layout.params["chain"]
+        at = {x.prim: x for x in layout.placements}
+        legs = []
+        for lg in ch["legs"]:
+            p0 = at[lg["obj"]]
+            legs.append(dict(lg, obj=GT.obj_name(lg["obj"]), obj_prim=lg["obj"], asset_id=p0.asset_id,
+                             start_xyz=[float(v) for v in p0.xyz], start_yaw_deg=float(p0.yaw_deg)))
+        out.update(kind="chain", legs=legs, q_ready=ch.get("q_ready"), video_cams=ch.get("video_cams"), sites=[])
+        d = ((layout.checks or {}).get("plan") or {}).get("detail") or {}
+        if d.get("signs") is not None:            # solved by the s5 plan check (oracle_chain.solve)
+            out.update(signs=d["signs"], q_ready=d["q_ready"])
         return out
     if task.template not in PLAN_TEMPLATES:
         out["error"] = f"template {task.template}: not supported by the R1 Pro reference solution yet"
@@ -199,8 +213,10 @@ def build_layout(ctx, task: TaskSpec, layout: Layout, scene: SceneMeta, assets: 
     moved = layout.params.get("moved_scene_objects") or []
     freeze = GT.scene_props(ctx, bg) if p.scene.get("freeze_props") else []
     enable = GT.disabled_colliders(ctx, bg) if p.scene.get("enable_collisions") else []
-    if moved or freeze or enable:
-        bg = GT.write_wrapper(ctx, name, bg, moved, freeze, enable)
+    lock = GT.scene_prop_arts(ctx, bg) if p.scene.get("freeze_props") else None      # office chair, fridge door: furniture
+    plates = GT.flat_plates(ctx, scene, moved) if p.scene.get("flat_supports") else None
+    if moved or freeze or enable or (lock and lock["roots"]) or plates:
+        bg = GT.write_wrapper(ctx, name, bg, moved, freeze, enable, lock, plates)
     d = ctx.out / TASK_DIR / name
     ov = p.scene.get("physics_overrides")
     files = GT.write_scene(d, objs, ctx.local(ov) if ov else None, f"bmkgen {p.name} {task.task_id} {layout.name} (R1 Pro)",
@@ -225,6 +241,7 @@ def build_layout(ctx, task: TaskSpec, layout: Layout, scene: SceneMeta, assets: 
     return {"task": name, "task_id": task.task_id, "layout": layout.name, "template": task.template,
             "spec": task.card_yaml, "card_id": task.bindings.get("card_id"), "platform": r.get("platform", "r1pro_wuji"), "end_effector": R1.EE,
             "hand_cfg": R1.control()["hand"]["runner_cfg"],
+            "video_cams": ((layout.params or {}).get("chain") or {}).get("video_cams"),
             "bindings": GT.card_bindings(task, layout, scene, assets), "robot": [float(v) for v in start],
             "arm": "right", "route": (layout.params.get("_nav") or {}).get("paths"),
             "stances": (layout.params.get("_nav") or {}).get("stances"),

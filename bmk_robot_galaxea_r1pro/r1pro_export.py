@@ -73,6 +73,7 @@ def build(project_path: str, task_id: str, max_layouts: int = 5, dest: str = "",
             "platform": e["platform"], "base": e.get("base", "holonomic"), "bindings": e["bindings"], "robot": e["robot"], "arm": e["arm"],
             # the runner's end effector config (run_episode.py --hand-cfg); manifests before 12-08 evening: Wuji
             "end_effector": e.get("end_effector", "wuji_hand"), "hand_cfg": e.get("hand_cfg", "configs/r1pro_hand.json"),
+            "video_cams": e.get("video_cams"),
             "instruction": e["instruction"], "instruction_zh": e.get("instruction_zh"), "scene_usd": e["scene_usd"],
             "t_max_steps": e["t_max_steps"], "control_hz": e["control_hz"], "physics_hz": e.get("physics_hz"),
             "objects": e.get("objects"), "plan": f"ref/plans/{e['task']}.json",
@@ -89,7 +90,7 @@ def build(project_path: str, task_id: str, max_layouts: int = 5, dest: str = "",
     from . import r1pro as R1
     RUN_SRC = Path(os.environ.get("R1_EVAL_CODE") or sitecfg.get("paths.bmk_repo"))
     hand_cfg = R1.control()["hand"]["runner_cfg"]
-    for f in ("tools/r1pro/run_episode.py", "bmk/adapters/isaac_r1pro.py", hand_cfg):
+    for f in ("tools/r1pro/run_episode.py", "bmk/adapters/isaac_r1pro.py", "bmk/adapters/geniesim_signals.py", hand_cfg):
         d = root / "repo" / f
         d.parent.mkdir(parents=True, exist_ok=True)
         if (RUN_SRC / f).exists():
@@ -134,13 +135,18 @@ def readme(info: dict, entries: list) -> str:
                      for e in entries)
     nulls = "、".join(f"{k}：{'判失败' if v['ok'] else '未判失败'}（{v.get('end_reason')}）" for k, v in info["null_policies"].items())
     task = entries[0].get("instruction_zh") or entries[0]["instruction"]
-    return f"""# {info['project']}（星海图 R1 Pro + Wuji 灵巧手评测包）
+    grip = info.get("end_effector") == "gripper"
+    ee = "原装平行夹爪（右手）" if grip else "Wuji 灵巧手"
+    robot = ("原装右夹爪，模型 `robot/galaxea_r1pro/r1pro_gripper.usda`" if grip else
+             "Wuji Hand 2.2 右手（20 自由度），模型 `robot/galaxea_r1pro/r1pro_wuji.usda`（OmniGibson 资产 MIT + wuji-description MIT；"
+             "增益取自 OmniGibson / wuji-sim）")
+    return f"""# {info['project']}（星海图 R1 Pro + {ee}评测包）
 
-- 机器人：星海图 Galaxea R1 Pro（全向底盘，虚拟关节）+ Wuji Hand 2.2 右手（20 自由度），模型 `robot/galaxea_r1pro/r1pro_wuji.usda`（OmniGibson 资产 MIT + wuji-description MIT；增益取自 OmniGibson / wuji-sim）。
+- 机器人：星海图 Galaxea R1 Pro（全向底盘，虚拟关节）+ {robot}。
 - 任务：{task}
 - 模板：{info['template']}；layout：{', '.join(info['layouts'])}（参考解全部成功；该任务全部 layout 中参考解成功 {info['ref_success_all_layouts']}）。
 - 空策略：{nulls}。判定卡 validate {info['card_validate']}，compile {info['card_compile']}；t_max {info['t_max_s']} s（参考解最长 {info['oracle_max_s']} s）。
-- 生成代码：generative-sim-bmk 分支 `galax-dex`，{info['generator']['commit']}；回放程序：evaluate_sim_bmk 分支 `r1pro-runner`（`repo/` 里有拷贝）。
+- 生成代码：{info['generator']['commit']}；回放程序：evaluate_sim_bmk 分支 `r1pro-runner`（`repo/` 里有拷贝）。
 
 | layout | 任务名 | 参考解用时 (s) | 参考解成功 / 次数 |
 |---|---|---|---|
@@ -148,11 +154,11 @@ def readme(info: dict, entries: list) -> str:
 
 ## 安装
 - `genie_sim_assets/` 下的文件拷到评测机的资产根目录（容器里是 `/geniesim_assets`）；场景底图、物体基础资产和机器人目录 `robot/galaxea_r1pro/`（`BMK_PACKAGE.json` 的 `requires`）评测机上要已有。
-- `repo/` 拷到 evaluate_sim_bmk 仓库根目录下（`configs/bmkgen/...`、`tools/r1pro/run_episode.py`、`bmk/adapters/isaac_r1pro.py`、`configs/r1pro_hand.json`）。
+- `repo/` 拷到 evaluate_sim_bmk 仓库根目录下（`configs/bmkgen/...`、`tools/r1pro/run_episode.py`、`bmk/adapters/isaac_r1pro.py`、`bmk/adapters/geniesim_signals.py`、`{info['hand_cfg']}`）。
 
 ## 运行
 - 单个 layout（自己的策略服务在 `<host:port>`，接口 r1pro-bmk/0.1，见 run_episode.py 文件头）：
-  `BMK_SPEC=<spec> BMK_CONTRACT=<contract> BMK_BINDINGS='<bindings json>' python3 tools/r1pro/run_episode.py --task <task> --scene /geniesim_assets/<scene_usd> --policy <host:port> --max-s <t_max_steps / control_hz>`
+  `BMK_SPEC=<spec> BMK_CONTRACT=<contract> BMK_BINDINGS='<bindings json>' python3 tools/r1pro/run_episode.py --hand-cfg {info['hand_cfg']} --truth --task <task> --scene /geniesim_assets/<scene_usd> --policy <host:port> --max-s <t_max_steps / control_hz>`
 - 参考解：generative-sim-bmk `tools/r1pro_episode.sh <manifest_r1pro.json> <task> <out_dir> <port> oracle <gpu>`，计划文件在 `ref/plans/`。
 """
 

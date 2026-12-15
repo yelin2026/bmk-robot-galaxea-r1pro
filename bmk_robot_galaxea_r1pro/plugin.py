@@ -144,6 +144,14 @@ class GalaxeaR1Pro(RobotPlugin):
                 return {"ok": bool(ok), "detail": {"model": "r1pro_arm_torso_ik", "plannable": False,
                                                    "kind": "unsupported" if unsupported else "no_grasp",
                                                    "unsupported": unsupported, "error": p["error"][:300]}}
+            if p.get("kind") == "chain":         # the whole arm path of every leg (oracle_chain.solve)
+                import os
+                from . import oracle_chain
+                from .oracle_server import Robot
+                os.environ.setdefault("R1PRO_URDF", str(w.ctx.local(w.card.urdf)))
+                r = oracle_chain.solve(Robot(), p)
+                return {"ok": bool(r["ok"]), "detail": {"model": "r1pro_chain_path", "plannable": bool(r["ok"]), "kind": "chain",
+                                                        "unsupported": False, "error": "" if r["ok"] else f"arm path: {r}"[:300], **r}}
             if p.get("kind") == "nav":
                 return {"ok": True, "detail": {"model": "r1pro_arm_torso_ik", "plannable": True, "kind": "nav",
                                                "unsupported": False, "error": ""}}

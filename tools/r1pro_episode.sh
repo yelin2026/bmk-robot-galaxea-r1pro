@@ -18,6 +18,8 @@ MAX_S=${MAX_S:-$TMAX}
 # end effector config of the runner (manifest hand_cfg: configs/r1pro_gripper.json | configs/r1pro_hand.json; older
 # manifests: Wuji)
 HAND_CFG=$(/usr/bin/python3.12 -c 'import json,sys; m=json.load(open(sys.argv[1])); e=[x for x in m if x["task"]==sys.argv[2]]; print((e[0] if e else {}).get("hand_cfg") or "configs/r1pro_hand.json")' "$MAN" "$TASK")
+# fixed video cameras of the task (manifest video_cams), else the follow camera
+VCAMS=$(/usr/bin/python3.12 -c 'import json,sys; m=json.load(open(sys.argv[1])); e=[x for x in m if x["task"]==sys.argv[2]]; v=(e[0] if e else {}).get("video_cams"); print(json.dumps(v) if v else "")' "$MAN" "$TASK")
 printf '{"task": "%s", "policy": "%s", "scene": "%s", "max_s": %s, "gpu": "%s", "port": %s}\n' \
   "$TASK" "$POLICY" "$SCENE" "$MAX_S" "$GPU" "$PORT" > "$W/episode.json"
 date +%s > "$W/start_epoch"
@@ -28,7 +30,7 @@ if ! grep -q "listening on" "$W/oracle.log"; then
   echo "oracle server did not start" > "$W/preflight_failed"; tail -20 "$W/oracle.log" >> "$W/preflight_failed"; kill $SRV 2>/dev/null; exit 3
 fi
 VID=(); [ "${VIDEO:-1}" = 1 ] && VID=(--video "$W/video")
-"$SIM/bin/geniesim-host-env.sh" env BMK_GPU="$GPU" BMK_OUT="$W/hook" BMK_SPEC="$SPEC" BMK_CONTRACT="$CONTRACT" \
+"$SIM/bin/geniesim-host-env.sh" env BMK_R1_VIDEO_CAMS="$VCAMS" BMK_GPU="$GPU" BMK_OUT="$W/hook" BMK_SPEC="$SPEC" BMK_CONTRACT="$CONTRACT" \
   BMK_BINDINGS="$(cat "$W/bindings.json")" \
   bash -c 'cd "$0" && exec python3 tools/r1pro/run_episode.py "$@"' \
   "$EVAL_CODE" --task "$TASK" --scene "$SCENE" --truth --hand-cfg "$HAND_CFG" --policy "127.0.0.1:$PORT" --max-s "$MAX_S" "${VID[@]}" > "$W/sim.log" 2>&1

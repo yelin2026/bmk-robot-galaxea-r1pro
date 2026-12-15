@@ -1397,10 +1397,15 @@ def main():
     from websockets.sync.server import serve
     logf = open(a.log, "a") if a.log else None
 
-    cu = start_planner(plan, a.log) if a.policy == "oracle" else None
+    chain = plan.get("kind") == "chain" and a.policy == "oracle"      # several legs with given grasp points: oracle_chain.py
+    cu = start_planner(plan, a.log) if a.policy == "oracle" and not chain else None
+    cls = Oracle
+    if chain:
+        from bmk_robot_galaxea_r1pro.oracle_chain import make_oracle
+        cls = make_oracle(Oracle)
 
     def handler(ws):
-        o = Oracle(plan, logf, a.policy, cu=cu)
+        o = cls(plan, logf, a.policy, cu=cu)
         for msg in ws:
             ws.send(msgpack.packb(o.act(msgpack.unpackb(msg, raw=False)), use_bin_type=True))
 
