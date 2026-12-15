@@ -152,6 +152,14 @@ class GalaxeaR1Pro(RobotPlugin):
                 r = oracle_chain.solve(Robot(), p)
                 return {"ok": bool(r["ok"]), "detail": {"model": "r1pro_chain_path", "plannable": bool(r["ok"]), "kind": "chain",
                                                         "unsupported": False, "error": "" if r["ok"] else f"arm path: {r}"[:300], **r}}
+            if p.get("kind") == "serve":         # the arm path of all four parts (oracle_serve.dry)
+                import os
+                from . import oracle_serve
+                from .oracle_server import Robot
+                os.environ.setdefault("R1PRO_URDF", str(w.ctx.local(w.card.urdf)))
+                r = oracle_serve.dry(Robot(), p)
+                return {"ok": bool(r["ok"]), "detail": {"model": "r1pro_serve_path", "plannable": bool(r["ok"]), "kind": "serve",
+                                                        "unsupported": False, "error": "" if r["ok"] else f"arm path: {r}"[:300], **r}}
             if p.get("kind") == "nav":
                 return {"ok": True, "detail": {"model": "r1pro_arm_torso_ik", "plannable": True, "kind": "nav",
                                                "unsupported": False, "error": ""}}

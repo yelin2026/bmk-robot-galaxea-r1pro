@@ -1397,11 +1397,14 @@ def main():
     from websockets.sync.server import serve
     logf = open(a.log, "a") if a.log else None
 
-    chain = plan.get("kind") == "chain" and a.policy == "oracle"      # several legs with given grasp points: oracle_chain.py
+    chain = plan.get("kind") in ("chain", "serve") and a.policy == "oracle"      # several legs with given grasp points: oracle_chain.py
     cu = start_planner(plan, a.log) if a.policy == "oracle" and not chain else None
     cls = Oracle
     if chain:
-        from bmk_robot_galaxea_r1pro.oracle_chain import make_oracle
+        if plan["kind"] == "serve":                                     # microwave -> low table: oracle_serve.py
+            from bmk_robot_galaxea_r1pro.oracle_serve import make_oracle
+        else:
+            from bmk_robot_galaxea_r1pro.oracle_chain import make_oracle
         cls = make_oracle(Oracle)
 
     def handler(ws):

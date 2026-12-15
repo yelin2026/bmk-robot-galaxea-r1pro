@@ -10,7 +10,7 @@ every leg) and again in the episode from the measured object and base poses (clo
 
 plan = {"kind": "chain", "legs": [leg, ...], "start": [x, y, yaw_deg], "signs": [0|1, ...], "q_ready": {joint: rad}}
 leg  = {"obj": name, "grasp": {"pos": [x, y, z] (object frame), "closing": [x, y] (object axis the jaw closes along) |
-        null (round: the jaw closes sideways), "open": m per finger at the release (default: fully open)},
+        null (round: the jaw closes sideways), "open" / "close": m per finger at the release / grasp (default: fully)},
         "grasp_stance": [x, y, yaw], "grasp_route": [[x, y, yaw], ...], "place_stance": ..., "place_route": ...,
         "place": {"xyz": object origin at rest, "yaw_deg": object yaw | null (as held)},
         "carry": [x, y, z] tool point while driving (base frame), "start_xyz" / "start_yaw_deg": s5 object pose}
@@ -336,7 +336,7 @@ def make_oracle(Oracle):
                     obs = yield self.move(Tg, V_NEAR, n + ":down")
                     obs = yield self.wait(WAIT_S)
                     e = np.linalg.norm((self.tool_b(obs) - Tg)[:3, 3])
-                    obs = yield self.jaw(H.CLOSED_Q, CLOSE_S)
+                    obs = yield self.jaw(float(leg["grasp"].get("close", H.CLOSED_Q)), CLOSE_S)
                     obs = yield self.wait(WAIT_S)
                     self.log(f"{n}: closed on {leg['obj']}, tool {e * 1000:.1f} mm off the grasp point, fingers "
                              f"{[round(self.qnow(obs)[j], 4) for j in H.FINGER_JOINTS]}")

@@ -28,7 +28,7 @@ MANIFEST = "manifest_r1pro.json"
 TASK_DIR = "r1pro_tasks"
 ASSETS_CTR = "/geniesim_assets"
 PLAN_TEMPLATES = ("pick_place", "place_on", "place_slot", "shelf_to_cart", "cart_to_surface")
-CHAIN_TEMPLATES = ("tidy_chain",)      # several pick-and-place legs with given grasp points: oracle_chain.py
+CHAIN_TEMPLATES = ("tidy_chain", "serve_hot_drink")      # several pick-and-place legs with given grasp points: oracle_chain.py
 NAV_TEMPLATES = ("nav_point", "nav_goto", "nav_avoid")
 GRASP_MARGIN_M = 0.0        # r1pro_hand limits are object widths already (s3 adds rules.GRASP_MARGIN_M for s1)
 
@@ -79,9 +79,12 @@ def plan(task: TaskSpec, layout: Layout, assets: Dict[str, AssetMeta], scene: Op
         legs = []
         for lg in ch["legs"]:
             p0 = at[lg["obj"]]
-            legs.append(dict(lg, obj=GT.obj_name(lg["obj"]), obj_prim=lg["obj"], asset_id=p0.asset_id,
-                             start_xyz=[float(v) for v in p0.xyz], start_yaw_deg=float(p0.yaw_deg)))
+            legs.append({"start_xyz": [float(v) for v in p0.xyz], "start_yaw_deg": float(p0.yaw_deg), **lg,
+                         "obj": GT.obj_name(lg["obj"]), "obj_prim": lg["obj"], "asset_id": p0.asset_id})
         out.update(kind="chain", legs=legs, q_ready=ch.get("q_ready"), video_cams=ch.get("video_cams"), sites=[])
+        if ch.get("serve"):
+            out.update(kind="serve", serve=dict(ch["serve"], cup=GT.obj_name(ch["serve"]["cup_prim"])))
+            return out
         d = ((layout.checks or {}).get("plan") or {}).get("detail") or {}
         if d.get("signs") is not None:            # solved by the s5 plan check (oracle_chain.solve)
             out.update(signs=d["signs"], q_ready=d["q_ready"])
@@ -162,7 +165,7 @@ def init_deg() -> Dict[str, float]:
 
 
 def write_task_usd(f: Path, objects_layer: str, background_ctr: str, robot_usd_ctr: str, start, task_info: dict,
-                   init: Dict[str, float], layout_json: dict) -> Path:
+                   init: Dict[str, float], layout_json: dict, bolted=()) -> Path:
     from pxr import Gf, Sdf, Usd, UsdGeom
     f.parent.mkdir(parents=True, exist_ok=True)
     if f.exists():
@@ -184,6 +187,15 @@ def write_task_usd(f: Path, objects_layer: str, background_ctr: str, robot_usd_c
     robot.AddTransformOp(opSuffix="pose").Set(pose)
     robot.GetPrim().SetCustomDataByKey("r1pro", {"start": [x, y, yaw], "base_joints": json.dumps(R1.BASE_JOINTS),
                                                  "note": "base on the virtual joints, relative to this Xform"})
+    for k, (body, T) in enumerate(bolted):       # appliances bolted down (layout.params.fixed_prims): world -> root link
+        from pxr import UsdPhysics
+        j = UsdPhysics.FixedJoint.Define(stage, f"/World/BmkBolt_{k}")
+        j.CreateBody1Rel().SetTargets([Sdf.Path(body)])
+        t, q = T.ExtractTranslation(), T.ExtractRotationQuat()
+        j.CreateLocalPos0Attr(Gf.Vec3f(t))
+        j.CreateLocalRot0Attr(Gf.Quatf(q))
+        j.CreateLocalPos1Attr(Gf.Vec3f(0))
+        j.CreateLocalRot1Attr(Gf.Quatf(1))
     layer.customLayerData = {"init_joint_positions_deg": init, "layout_json": json.dumps(layout_json, ensure_ascii=False),
                              "robot": "r1pro_" + ("gripper" if R1.EE == "gripper" else "wuji"), "source": "generative-sim-bmk bmk_robot_galaxea_r1pro/r1pro_task.py"}
     layer.Save()
@@ -199,12 +211,19 @@ def build_layout(ctx, task: TaskSpec, layout: Layout, scene: SceneMeta, assets: 
     if layout.parent and "_" in layout.name:
         name += "_" + GT.slug(layout.name.split("_", 1)[1]).lower()
     GT.normalize(task, layout)
-    objs = []
+    objs, bolted = [], []
     for pl in layout.placements:
         a = assets.get(pl.asset_id)
         usd = a.usd if a and a.usd else next((x["path"] for x in p.assets if x["id"] == pl.asset_id), "")
         objs.append({"name": GT.obj_name(pl.prim), "asset_id": pl.asset_id, "usd": ctx.ctr(usd),
                      "xyz": [float(v) for v in pl.xyz], "yaw": float(pl.yaw_deg)})
+        if pl.prim in (layout.params.get("fixed_prims") or ()):
+            from pxr import Gf
+            rl = GT.root_link(ctx.local(usd))
+            if rl:
+                Tl = Gf.Matrix4d().SetRotate(Gf.Quatd(*rl["quat_wxyz"])) * Gf.Matrix4d().SetTranslate(Gf.Vec3d(*rl["pos"]))
+                To = Gf.Matrix4d().SetRotate(Gf.Rotation(Gf.Vec3d(0, 0, 1), float(pl.yaw_deg))) * Gf.Matrix4d().SetTranslate(Gf.Vec3d(*map(float, pl.xyz)))
+                bolted.append((f"/World/Objects/{GT.obj_name(pl.prim)}" + ("" if rl["path"] in (".", "") else "/" + rl["path"]), Tl * To))
         phys = (layout.params.get("physics") or {}).get(GT.obj_name(pl.prim))
         if phys:
             objs[-1]["physics"] = dict(phys)
@@ -229,7 +248,7 @@ def build_layout(ctx, task: TaskSpec, layout: Layout, scene: SceneMeta, assets: 
             "source": "generative-sim-bmk", "project": p.name}
     f = write_task_usd(ctx.out / TASK_DIR / f"{name}.usda", ctx.ctr(str(d / "scene.usda")), f"{ASSETS_CTR}/{bg}",
                        ctx.ctr(r.get("usd", "")), start, info, init_deg(),
-                       {"task_id": task.task_id, "layout": layout.name, "stances": layout.params.get("_nav", {}).get("stances")})
+                       {"task_id": task.task_id, "layout": layout.name, "stances": layout.params.get("_nav", {}).get("stances")}, bolted)
     files.append(f)
     t_max_steps = int(round(task.t_max_s * R1.CONTROL_HZ))
     pl_ = add_routes(plan(task, layout, assets, scene), layout)
