@@ -34,7 +34,7 @@ import numpy as np
 PKG = Path(__file__).resolve().parent                    # this plugin package
 SPHERES_JSON = PKG / "data" / "r1pro_curobo_spheres.json"
 SMALL_M = 0.6            # mesh collider with a bounding-box diagonal below this -> oriented box
-MESH_MAX_TRIS = 60000    # larger meshes are decimated by face striding (cuRobo builds a warp BVH per mesh)
+MESH_MAX_TRIS = 60000    # of larger meshes the largest faces are kept (cuRobo builds a warp BVH per mesh)
 
 R1_TORSO = ["torso_joint1", "torso_joint2", "torso_joint3"]
 R1_ARM = [f"right_arm_joint{k}" for k in range(1, 8)]
@@ -54,7 +54,12 @@ WUJI_SPHERES = ([[x, 0.0, z, 0.032] for x in (-0.05, -0.012) for z in (-0.06, -0
 GRIPPER_SPHERES_FALLBACK = ([[-0.0295, 0.0, -0.124, 0.04]] + [[x, y, -0.153, 0.015] for x in (-0.0145, -0.0445) for y in (-0.042, 0.042)]
                             + [[-0.0295, s * y, z, r] for s in (1, -1) for y, z, r in ((0.058, -0.183, 0.01), (0.057, -0.203, 0.008),
                                                                                      (0.055, -0.218, 0.007), (0.053, -0.233, 0.005))])
-ATTACH_N = 16            # pre-allocated spheres of the held object
+# the wrist camera (right_realsense_link) of the R1 Pro gripper is its own collision link: callers switch the spheres of
+# right_arm_link7 off while the fingers close around an object, the camera never closes around anything (12-16 PLC-2
+# L1 / L11: switched off with the hand, the planned side grasp had the camera 2 cm inside the counter)
+CAMERA_LINK = "wrist_camera"
+CAMERA_X_MIN = 0.0       # link7 x of the camera's spheres in the gripper list (gripper body / fingers: x <= -0.0145)
+ATTACH_N = 32            # pre-allocated spheres of the held object
 
 
 # ---------------------------------------------------------------------------------------------------- robot
@@ -135,11 +140,17 @@ def r1pro_robot_cfg(urdf: str, spheres: Optional[Dict[str, list]] = None, lock: 
     cs = {l: [{"center": s[:3], "radius": s[3]} for s in sph.get(l, [])] for l in coll if l != "attached_object"}
     if hand:
         cs.setdefault("right_arm_link7", [])
-        cs["right_arm_link7"] = cs["right_arm_link7"] + [{"center": s[:3], "radius": s[3]} for s in ee_spheres(hand)]
+        ees = ee_spheres(hand)
+        cam = [s for s in ees if s[0] > CAMERA_X_MIN] if str(hand) == "gripper" else []
+        cs["right_arm_link7"] = cs["right_arm_link7"] + [{"center": s[:3], "radius": s[3]} for s in ees if s not in cam]
+        if cam:
+            cs[CAMERA_LINK] = [{"center": s[:3], "radius": s[3]} for s in cam]
+            coll.append(CAMERA_LINK)
     cs = {k: v for k, v in cs.items() if v}
     coll = [l for l in coll if l in cs or l == "attached_object"]
     # self collision: links within two joints of each other never count (the sphere fits overlap at the joints)
     parent = {v["child"]: v["parent"] for v in jinfo.values()}
+    parent[CAMERA_LINK] = "right_arm_link7"
 
     def up(l, n):
         out = [l]
@@ -161,8 +172,8 @@ def r1pro_robot_cfg(urdf: str, spheres: Optional[Dict[str, list]] = None, lock: 
                 continue
             if b in up(a, 3) or a in up(b, 3):
                 ig.add(b)
-        if a in ("right_arm_link7", "attached_object"):
-            ig |= {"right_arm_link6", "right_arm_link5", "attached_object", "right_arm_link7"} - {a}
+        if a in ("right_arm_link7", "attached_object", CAMERA_LINK):
+            ig |= ({"right_arm_link6", "right_arm_link5", "attached_object", "right_arm_link7", CAMERA_LINK} & set(coll)) - {a}
         ignore[a] = ig | set(ignore.get(a, ()))
     ignore = {a: sorted(v) for a, v in ignore.items()}
     for t in ("torso_link3", "torso_link4", "zed_link"):          # the shoulders sit in the chest
@@ -187,7 +198,10 @@ def r1pro_robot_cfg(urdf: str, spheres: Optional[Dict[str, list]] = None, lock: 
         "extra_collision_spheres": {"attached_object": ATTACH_N},
         "extra_links": {"attached_object": {"parent_link_name": "right_arm_link7", "link_name": "attached_object",
                                             "fixed_transform": [0, 0, 0, 1, 0, 0, 0], "joint_type": "FIXED",
-                                            "joint_name": "attach_joint"}},
+                                            "joint_name": "attach_joint"},
+                        **({CAMERA_LINK: {"parent_link_name": "right_arm_link7", "link_name": CAMERA_LINK,
+                                          "fixed_transform": [0, 0, 0, 1, 0, 0, 0], "joint_type": "FIXED",
+                                          "joint_name": "wrist_camera_joint"}} if CAMERA_LINK in coll else {})},
         "self_collision_ignore": ignore,
         "self_collision_buffer": {l: 0.0 for l in coll},
         "use_global_cumul": True,
@@ -199,19 +213,38 @@ def r1pro_robot_cfg(urdf: str, spheres: Optional[Dict[str, list]] = None, lock: 
     return {"robot_cfg": {"kinematics": kin}}
 
 
+def largest_faces(pts, faces, n):
+    """the n largest triangles. Dropping every k-th face instead (until 12-16) left holes in the boards: 38 % of the store
+    shelf's surface, 10 % of the cashier counter's in the planner's world, arm and camera were planned through them"""
+    a = np.linalg.norm(np.cross(pts[faces[:, 1]] - pts[faces[:, 0]], pts[faces[:, 2]] - pts[faces[:, 0]]), axis=1)
+    return faces[np.sort(np.argsort(-a, kind="stable")[:n])]
+
+
 def object_spheres(size_m, T_link_obj: np.ndarray, n: int = ATTACH_N, shrink: float = 0.9) -> List[List[float]]:
     """spheres (x, y, z, r in the link frame) filling an object's box (size_m, centred at its origin) held at
     T_link_obj; padded to n with far-away zero spheres (cuRobo ignores r < 0)"""
     sx, sy, sz = [float(v) for v in size_m]
-    r = 0.5 * min(sx, sy, sz) * shrink
-    nx, ny, nz = [max(1, int(math.ceil(v / (2 * r)))) for v in (sx, sy, sz)]
+    if abs(sx - sy) < 0.02 * max(sx, sy):      # can, bottle, fruit: inscribed spheres fit the round body
+        r = in_ = 0.5 * min(sx, sy, sz) * shrink
+        step = 2 * r
+    else:
+        # a box: inscribed spheres leave its edges / corners open by 1.6 cm (12-16 PLC-1 L0: the planned way in passed
+        # the box's lower edge through the shelf board, the box turned over in the hand). Centres nearer to the faces:
+        # corner gap 0.2 r, faces stick out 0.3 r (4 / 6 mm for a 5 cm box)
+        r = 0.38 * min(sx, sy, sz)
+        in_, step = 0.7 * r, 1.4 * r
+    cnt = lambda v: 1 if v <= 2 * in_ + 1e-6 else 1 + int(math.ceil((v - 2 * in_) / step - 1e-6))
+    nx, ny, nz = [cnt(v) for v in (sx, sy, sz)]
+    while nx * ny * nz > n and step < max(sx, sy, sz):      # long box: wider spacing, the corners keep their spheres
+        step *= 1.1
+        nx, ny, nz = [cnt(v) for v in (sx, sy, sz)]
     pts = []
     for i in range(nx):
         for j in range(ny):
             for k in range(nz):
-                p = np.array([(-sx / 2 + r) + (sx - 2 * r) * (i / max(1, nx - 1)) if nx > 1 else 0.0,
-                              (-sy / 2 + r) + (sy - 2 * r) * (j / max(1, ny - 1)) if ny > 1 else 0.0,
-                              (-sz / 2 + r) + (sz - 2 * r) * (k / max(1, nz - 1)) if nz > 1 else 0.0, 1.0])
+                p = np.array([(-sx / 2 + in_) + (sx - 2 * in_) * (i / max(1, nx - 1)) if nx > 1 else 0.0,
+                              (-sy / 2 + in_) + (sy - 2 * in_) * (j / max(1, ny - 1)) if ny > 1 else 0.0,
+                              (-sz / 2 + in_) + (sz - 2 * in_) * (k / max(1, nz - 1)) if nz > 1 else 0.0, 1.0])
                 pts.append((T_link_obj @ p)[:3].tolist() + [r])
     if len(pts) > n:
         idx = np.linspace(0, len(pts) - 1, n).round().astype(int)
@@ -346,7 +379,7 @@ class SceneGeom:
                 k += c
             faces = np.asarray(faces, int)
             if len(faces) > MESH_MAX_TRIS:
-                faces = faces[:: int(math.ceil(len(faces) / MESH_MAX_TRIS))]
+                faces = largest_faces(pts, faces, MESH_MAX_TRIS)
             verts = (T[:3, :3] @ pts.T).T + T[:3, 3]         # world (or later object) frame
             wl, wh = verts.min(0), verts.max(0)
             return {"kind": "mesh", "T": np.eye(4), "verts": verts, "faces": faces, "lo": wl, "hi": wh}

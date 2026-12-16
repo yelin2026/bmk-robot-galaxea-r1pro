@@ -48,3 +48,19 @@ action: optional rows of
 - `hand`: rows of closure 0 (open) .. 1 (closed) with optional `grasp_type` (`pinch` | `power`, default from r1pro_hand),
 - `done`: true.
 Hook gripper state: joint `r_index_finger_mcp_flex`, BMK_GRIP_OPEN lower, BMK_GRIP_DELTA from r1pro_hand.
+
+## Gripper reference solution next to shelves and in carts (12-16, real arm effort 55 / 25 / 18 N m)
+With the old 3x arm effort the arm pushed through what it touched; with the real one it stalls. What the planner has to get right:
+- world: `curobo_env.largest_faces` keeps the largest triangles of big meshes. Dropping every k-th face left 38 % of the
+  store shelf and 10 % of the cashier counter, plans went through the holes.
+- wrist camera: its own collision link `wrist_camera`, stays on when the hand spheres are off. Side grasps are tried with
+  the camera below and above (roll 0 / 180): below, it reaches deeper than half an 11.5 cm can.
+- held box: spheres near its faces and corners (`object_spheres`), 4 mm corner gap instead of 16.
+- cart: grasp -> pre-grasp -> via worked out backwards from a clear grasp posture as checked lines (`line_q`); hand tilted
+  +-20 / 35 deg when no upright grasp is clear; fingers close to 4 mm inside the box faces (`box_close_q`).
+- carry: straight up as a checked line when cuRobo finds no path, lower for a tilted hand (bottom 5 cm over the basket rim).
+- drive: the carry posture is swept along the route (`drive_hits`), another hand position is taken when it touches
+  something; a hand turned for the drive is turned back for the place.
+- shelf: `place_alternatives`: entry pose in front of the shelf, line in, line down (6 / 3.5 cm), out the same way.
+- `PlannerClient` starts the planner again after a request over its timeout.
+Checks: `tools/curobo_offline.py` (no sim), the `drive_hits` / `line_q` lines of oracle.log (link and depth).

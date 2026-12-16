@@ -36,6 +36,13 @@ STEP_M = 0.01                     # straight segments: IK every STEP_M
 CTRL_HZ = 30.0
 SPEED = {"arm": 0.9, "straight": 0.12}       # rad/s of the largest joint move, m/s of straight tool moves
 STRAIGHT_REL_TOL = 0.03  # m: worst IK error accepted for the straight retreat / up after a release (cuRobo place in)
+PLACE_PRE_LOW = (0.06, 0.035)    # m: pre-place heights tried when PLACE_PRE is blocked from above (shelf board)
+CU_PLAN_S = 180           # s: one cuRobo plan (5-20 s alone, > 90 s seen on a GPU shared with other jobs)
+PLACE_ALT_S = 300.0       # wall-clock limit of the search for another way into the shelf
+DRIVE_TOL = 0.001       # m: graze accepted along the drive (more and the place plans start in collision)
+SQUEEZE = 0.004          # m: finger target inside a box's face (40 N at the finger drive's 1e4 N/m)
+LINE_PEN = 0.012        # m: sphere-fit graze accepted on a per-point straight move
+LINE_DEV = 0.015        # m: a straight-in / lift / place-down path may leave its line by this much
 RETREAT = 0.10          # m back along the approach after a side release (before going up)
 CLOSE_S, RELEASE_S, HOLD_S = 1.2, 0.8, 0.5
 NAV_TOL = (0.03, 3.0)             # m, deg: base within this of a waypoint goes on
@@ -243,6 +250,12 @@ class Robot:
                           extra_search=None, mode="pose", w_rot=0.3, n_seeds=1, q_rest=q_prev)
         return q, pe, math.degrees(re)
 
+    def U_l7(self, q):
+        """right_arm_link7 pose (base frame)"""
+        if getattr(self, "_l7_chain", None) is None:
+            self._l7_chain = self.U.chain("base_link", "right_arm_link7", q_default=self.q_rest)
+        return self._l7_chain.fk(dict(self.q_rest, **q))
+
     def fk(self, gtype, q):
         return self.chain(gtype).fk(q)
 
@@ -360,7 +373,21 @@ class Oracle(RegraspMixin):
     def hand(self, gtype, which, dur):
         t = self.rob.H.TYPES[gtype]
         q_to = dict(t[which])
+        if which == "closed" and getattr(self, "close_q", None):
+            q_to = {k: max(v, self.close_q) for k, v in q_to.items()}
         return self.emit_joints(q_to, speed=10.0, min_s=dur)
+
+    def box_close_q(self, obs, T_tool_w):
+        """finger target (m from the jaw centre) for a box in a cart: SQUEEZE inside its face along the jaw axis. Both
+        fingers driven to 0 press with the same saturated 60 N wherever the box is, nothing centres it: the 30 g toy box
+        was pushed along the jaw or out of it (12-16 PLC-1 L0 g1). None: close fully (Wuji hand, round objects)"""
+        sz = self.p.get("size_m")
+        if _ee() != "gripper" or not getattr(self, "g_in_cart", False) or not sz or abs(sz[0] - sz[1]) < 0.1 * max(sz[0], sz[1]):
+            return None
+        Rl = (T_tool_w @ np.linalg.inv(self.rob.offs[self.gt]))[:3, :3]
+        u = np.abs(self.obj_T(obs)[:3, :3].T @ Rl[:, 1])                # jaw axis (link7 y) in the box frame
+        half = min(0.5 * float(v) / max(1e-6, float(c)) for v, c in zip(sz, u))
+        return max(0.0, half - SQUEEZE)
 
     def base_rows(self, obs, stance, route=None, v=NAV_V, w_deg=60.0):
         pts = [list(map(float, w)) for w in (route or [])] + [list(map(float, stance))]
@@ -419,6 +446,10 @@ class Oracle(RegraspMixin):
             a0 = math.degrees(math.atan2(ax[1], ax[0]) - byaw)
             yaws = [a0 + d for d in ((0, 180, 10, -10, 190, 170) if cont is None else
                                      (0, 180, 10, -10, 190, 170, 20, -20, 200, 160, 30, -30, 210, 150))]
+            if cont is not None and _ee() == "gripper" and max(sz[0], sz[1]) <= H.max_width(gtype):
+                # a box next to the basket wall, narrow side towards it: the open jaw (half width 6.8 cm) does not fit
+                # between box and wall, across the wider side it runs along the wall (12-16 PLC-1 L12)
+                yaws += [a0 + 90 + d for d in (0, 180, 10, -10, 190, 170)]
         elif mode == "top":
             yaws = [0, 20, -20, 40, -40, 60, -60, 90] if cont is None else list(range(0, 360, 15))
         else:
@@ -446,14 +477,21 @@ class Oracle(RegraspMixin):
             alt_top = True
         allc = []
         use_cu = self.cu_ready()        # all candidates, then the cheapest one cuRobo reaches without collisions
-        for mode, yd, centre, tcp_w, pre_back, mode_pen in cands:
+        if _ee() == "gripper":
+            # the jaw is symmetric under a half turn about the approach, the wrist camera is not: below the gripper it
+            # reaches 7.4 cm under the jaw axis, deeper than half an 11.5 cm can (12-16 PLC-2: 2 cm into the counter in
+            # every side grasp, the old 3x arm effort pushed through it). Both rolls; cuRobo's check picks the clear one
+            cands = [c + (r_,) for c in cands for r_ in ((0, 180) if c[0] == "side" else (0,))]
+        else:
+            cands = [c + (0,) for c in cands]
+        for mode, yd, centre, tcp_w, pre_back, mode_pen, roll in cands:
             a = byaw + math.radians(yd)
             if mode == "top":
                 ap = np.array([0, 0, -1.0])
                 fing = np.array([math.cos(a), math.sin(a), 0.0])
             else:
                 ap = np.array([math.cos(a), math.sin(a), 0.0])
-                fing = np.array([math.cos(a - math.pi / 2), math.sin(a - math.pi / 2), 0.0])
+                fing = np.array([math.cos(a - math.pi / 2), math.sin(a - math.pi / 2), 0.0]) * (-1.0 if roll else 1.0)
             Rg = np.column_stack([np.cross(fing, ap), fing, ap])          # tool frame of the chain (z ap, y closing)
             # link7 rotation from the tool frame and the end effector's tool axes in link7 (Wuji: y = approach,
             # z = -fingers; gripper: z = -approach, y = closing)
@@ -494,7 +532,7 @@ class Oracle(RegraspMixin):
                 # approach put the thumb / wrist into the shelf post)
                 cost = cost_g + w_b + w_u + 0.0001 * abs(yd - yaws[0]) + mode_pen
                 cost += self.rg_cand_pen(mode, byaw + math.radians(yd))   # re-grasp: away from the failed approach
-            cand = {"cost": cost, "yaw": yd, "type": gtype, "mode": mode, "Tw": (Tg, Tp, Tl), "qg": qg,
+            cand = {"cost": cost, "yaw": yd, "roll": roll, "type": gtype, "mode": mode, "Tw": (Tg, Tp, Tl), "qg": qg,
                     "path_b": path_b, "path_u": path_u, "err": [round(w_b, 4), round(pe_g, 4), round(w_u, 4)],
                     # the per-point search would have stopped here (preference order of the candidate list)
                     "early": bool(cost < 0.006 and not (alt_top and mode == "side" and abs(yd) >= 45)),
@@ -506,13 +544,47 @@ class Oracle(RegraspMixin):
                 break
         if use_cu and allc:
             best = self.cu_pick_grasp(obs, allc) or best
+            if not self.cu_hand_on and cont is not None and _ee() == "gripper":
+                # an object in a corner of the basket / next to the handle bar: hand leaning away from it (tilt about the
+                # closing axis, pads still level). cuRobo only, after every upright candidate (12-16 PLC-1 L10)
+                tl_c = []
+                for yd in dict.fromkeys(yaws):
+                    for tilt in (20, -20, 35, -35):
+                        a, t_ = byaw + math.radians(yd), math.radians(tilt)
+                        fing = np.array([math.cos(a), math.sin(a), 0.0])
+                        ap = math.cos(t_) * np.array([0, 0, -1.0]) + math.sin(t_) * np.cross(np.array([0, 0, -1.0]), fing)
+                        Rg = np.column_stack([np.cross(fing, ap), fing, ap])
+                        Tg = np.eye(4)
+                        Tg[:3, :3] = Rg
+                        Tg[:3, 3] = centre + Rg @ self.rob.offs[gtype][:3, :3].T @ (tcp0 - tcp_w)
+                        Tp, Tl = Tg.copy(), Tg.copy()
+                        Tp[:3, 3] -= ap * float(T.get("pre_back_m", 0.2))
+                        Tl[2, 3] += LIFT
+                        tl_c.append({"cost": 20.0 + abs(tilt) * 0.01, "yaw": yd, "roll": 0, "tilt": tilt, "type": gtype,
+                                     "mode": "top", "Tw": (Tg, Tp, Tl), "qg": None, "path_b": None, "path_u": None,
+                                     "err": [9.9, 9.9, 9.9], "early": False, "order": len(tl_c)})
+                bt = self.cu_pick_grasp(obs, tl_c, n_max=len(tl_c), hand_only=True)
+                if bt is not None:
+                    best = bt
+        self.g_in_cart = cont is not None
         if best is None:
             raise RuntimeError("no grasp direction keeps the fingers inside the container")
-        self.log(f"grasp plan: {best['mode']} {best['type']} yaw {best['yaw']} cost {best['cost']:.4f} "
+        self.log(f"grasp plan: {best['mode']} {best['type']} yaw {best['yaw']} roll {best.get('roll', 0)} tilt {best.get('tilt', 0)} cost {best['cost']:.4f} "
                  f"pos err pre/grasp/lift {best['err']} width {width:.3f} depth {depth:.3f}", cost=best["cost"])
         return best
 
-    def cu_pick_grasp(self, obs, allc, n_max=24):
+    def cu_ik(self, w, poses, n=24):
+        """cuRobo IK of many poses in batches of n (90 poses at once ran into the request timeout, which ends the planner)"""
+        out = {"ok": [], "q": []}
+        for i in range(0, len(poses), n):
+            r = self.cu.request(dict(w, cmd="ik", poses=poses[i:i + n]), 120)
+            if not isinstance(r.get("ok"), list):
+                return r
+            out["ok"] += r["ok"]
+            out["q"] += r["q"]
+        return out
+
+    def cu_pick_grasp(self, obs, allc, n_max=24, hand_only=False):
         """cheapest grasp candidate whose grasp pose (hand spheres off, target out of the world) and pre-grasp pose
         (everything on) have a collision-free cuRobo IK; 12-08 PLC-3 L3: the per-point IK grasp put the forearm 1-7 cm
         into the cart handle (others_disturbed, cart pushed)"""
@@ -526,6 +598,7 @@ class Oracle(RegraspMixin):
             return None
         Tbi = np.linalg.inv(self.Tbase(obs))
         self.gt = ok_c[0]["type"]
+        self.cu_hand_on = False
         qa = self.qnow(obs)
         start = {k: qa[k] for k in qa if k.startswith(("torso_", "left_arm_joint", "right_arm_joint"))}
         objs = (obs.get("truth") or {}).get("objects") or {}
@@ -533,19 +606,24 @@ class Oracle(RegraspMixin):
              "start": start, "attach": None}
         Lg = [self.l7(Tbi @ c["Tw"][0]).tolist() for c in ok_c]
         Lp = [self.l7(Tbi @ c["Tw"][1]).tolist() for c in ok_c]
-        rg = self.cu.request(dict(w, cmd="ik", poses=Lg, disable=[], exclude=[self.p["obj"]]), 60)
-        rg_off = self.cu.request(dict(w, cmd="ik", poses=Lg, disable=["right_arm_link7"], exclude=[self.p["obj"]]), 60)
-        rp = self.cu.request(dict(w, cmd="ik", poses=Lp, disable=[], exclude=[]), 60)
+        rg = self.cu_ik(dict(w, disable=[], exclude=[self.p["obj"]]), Lg)
+        # fingers / palm off: right_arm_link7 only, the wrist camera (its own collision link) stays on
+        rg_off = {} if hand_only else self.cu_ik(dict(w, disable=["right_arm_link7"], exclude=[self.p["obj"]]), Lg)
+        rp = self.cu_ik(dict(w, disable=[], exclude=[]), Lp)
         if "ok" not in rg or not isinstance(rg.get("ok"), list) or not isinstance(rp.get("ok"), list):
             self.log(f"curobo: grasp IK check failed ({rg.get('status')} / {rp.get('status')})")
             return None
         # grasp pose with the hand spheres on first (wrist / palm clear of basket walls and shelf posts), then off
         hand_on = any(a and b for a, b in zip(rg["ok"], rp["ok"]))
+        self.cu_hand_on = hand_on
+        if hand_only and not hand_on:
+            self.log(f"curobo grasp check: none of {len(ok_c)} tilted grasps is clear of the scene")
+            return None
         if not hand_on and isinstance(rg_off.get("ok"), list):
             self.log("curobo grasp check: no grasp with the hand clear of the scene, hand spheres off")
             rg = rg_off
         feas = [(c, a, b) for c, a, b in zip(ok_c, rg["ok"], rp["ok"])]
-        self.log("curobo grasp check: " + ", ".join(f"{c['mode'][0]}{c['yaw']}:{int(a)}{int(b)}" for c, a, b in feas),
+        self.log("curobo grasp check: " + ", ".join(f"{c['mode'][0]}{c['yaw']:.0f}{'r' if c.get('roll') else ''}{'/%d' % c['tilt'] if c.get('tilt') else ''}:{int(a)}{int(b)}" for c, a, b in feas),
                  curobo={"seg": "grasp_check", "ok": any(a and b for _, a, b in feas), "n": len(feas),
                          "n_ok": sum(1 for _, a, b in feas if a and b)})
         for i, (c, a, b) in enumerate(feas):
@@ -566,13 +644,13 @@ class Oracle(RegraspMixin):
             return None
         rs = self.cu.request(dict(w, cmd="ik", poses=[self.l7(Tbi @ T).tolist() for _, T in short], disable=[],
                                   exclude=[]), 60)
-        for (i, Tp2), ok in zip(short, rs.get("ok") or []):
+        for k_, ((i, Tp2), ok) in enumerate(zip(short, rs.get("ok") or [])):
             if ok:
                 c = feas[i][0]
                 self.log(f"curobo grasp check: {c['mode']} yaw {c['yaw']} with a pre-grasp "
                          f"{np.linalg.norm(Tp2[:3, 3] - c['Tw'][0][:3, 3]):.2f} m from the grasp")
                 return dict(c, Tw=(c["Tw"][0], Tp2, c["Tw"][2]), path_b=None, cu_qg=rg["q"][i],
-                            cu_qp=rs["q"][short.index((i, Tp2))])
+                            cu_qp=rs["q"][k_])
         return None
 
     def container(self, obs, p_obj):
@@ -610,8 +688,15 @@ class Oracle(RegraspMixin):
         basket walls (cart footprint shrunk by margin); 12-07 PLC-1: the fingers pushed the box against the wall"""
         c, yaw, hx, hy = cont[:4]
         side = np.cross(ap, fing)
-        pts = [centre + fing * 0.10, centre - fing * 0.05, centre + side * 0.045, centre - side * 0.045,
-               centre + fing * 0.10 + side * 0.04, centre + fing * 0.10 - side * 0.04]
+        if _ee() == "gripper":
+            # R1 Pro gripper, fingers open: 6.8 cm each way along the closing axis, the wrist camera 7.5 cm out on one
+            # side (+side, see plan_grasp roll), the body 3 cm on the other; walls at their inner face
+            pts = [centre + fing * 0.068, centre - fing * 0.068, centre + side * 0.075, centre - side * 0.03,
+                   centre + side * 0.075 - fing * 0.075, centre + side * 0.075 + fing * 0.017]
+            margin = 0.045
+        else:
+            pts = [centre + fing * 0.10, centre - fing * 0.05, centre + side * 0.045, centre - side * 0.045,
+                   centre + fing * 0.10 + side * 0.04, centre + fing * 0.10 - side * 0.04]
         pen = 0.0
         for p in pts:
             d = p[:2] - c
@@ -710,6 +795,20 @@ class Oracle(RegraspMixin):
         Tbi = np.linalg.inv(self.Tbase(obs))
         q_pre = b["path_b"][-1] if b["path_b"] else dict(self.q_actual(obs), **{
             k: v for k, v in b["cu_qp"].items() if k in self.rob.arm + self.rob.torso})
+        self.g_line = None
+        if self.cu_ready() and self.g_in_cart and b.get("cu_qg"):
+            # in a cart: the whole approach as one checked line, worked out backwards from the clear grasp posture (it
+            # picks the elbow): grasp -> pre-grasp -> via, then one path to the via. Planned forwards the straight-in
+            # swerved up to 7 cm or ended in the unchecked per-point path (12-16 PLC-1 L12 b1, L0 b3)
+            qg_ = dict(self.q_actual(obs), **{k: v for k, v in b["cu_qg"].items() if k in self.rob.arm + self.rob.torso})
+            l1 = self.line_q(obs, qg_, self.l7(Tbi @ Tp), [self.p["obj"]], what="grasp_in backwards")
+            l2 = self.line_q(obs, l1[-1], self.l7(Tbi @ Tv), what="pre backwards") if l1 else None
+            r1 = self.cu_seg(obs, "via_js", self.q_actual(obs), {"q": l2[-1]}, timeout=20.0, attempts=8) if l2 else None
+            if r1 is not None:
+                self.g_line = l1[::-1][1:] + [qg_]
+                self.cu_pre = l1[-1]
+                return [self.hand(self.gt, "pre", 0.3), r1[0],
+                        self.emit_path(l2[::-1][1:] + [l1[-1]], float(np.linalg.norm(Tv[:3, 3] - Tp[:3, 3])))]
         back, wv = self.straight(obs, self.gt, Tbi @ Tp, Tbi @ Tv, q_pre)
         if wv >= 0.01:                        # arm alone cannot: let the torso rise / lean back with it
             back, wv = self.straight(obs, self.gt, Tbi @ Tp, Tbi @ Tv, q_pre, with_torso=True)
@@ -794,22 +893,31 @@ class Oracle(RegraspMixin):
             b = dict(b, Tw=(Tg, Tp, Tl))
             self.gplan = b
         Tbi = np.linalg.inv(self.Tbase(obs))
+        self.close_q = self.box_close_q(obs, Tg)
+        if self.close_q:
+            self.log(f"grasp in: fingers close to {self.close_q:.3f} m from the jaw centre")
         if self.cu_ready():
             # cuRobo straight-in from the actual joints (closed loop, one continuous trajectory: no branch jumps),
             # hand spheres off (it closes around the object), arm / torso still checked
             qa = self.q_actual(obs)
             T_from = self.l7(self.rob.fk(self.gt, dict(self.rob.q_rest, **qa)))
             Lg = self.l7(Tbi @ Tg)
-            rg = self.cu_seg(obs, "grasp_in", qa, {"T": Lg}, constraint=self.lin_axis(T_from, Lg),
-                             disable=["right_arm_link7"], exclude=[self.p["obj"]],
-                             dist=float(np.linalg.norm(Tg[:3, 3] - Tp[:3, 3])))
+            gl = getattr(self, "g_line", None)
+            if gl and not moved and max(abs(qa[k] - v) for k, v in gl[0].items()) < 0.05 and \
+                    np.linalg.norm((self.rob.U_l7(gl[-1]) - Lg)[:3, 3]) < 0.008:
+                self.log("grasp in: the line checked with the grasp plan")
+                rg = self.emit_path(gl, float(np.linalg.norm(Tg[:3, 3] - Tp[:3, 3]))), gl[-1]
+            else:
+                rg = self.cu_seg(obs, "grasp_in", qa, {"T": Lg}, constraint=self.lin_axis(T_from, Lg),
+                                 disable=["right_arm_link7"], exclude=[self.p["obj"]],
+                                 dist=float(np.linalg.norm(Tg[:3, 3] - Tp[:3, 3])), straight=True)
             if rg is not None:
                 out = [rg[0], self.hand(self.gt, "closed", CLOSE_S)]
                 Ll = self.l7(Tbi @ Tl)
                 T_l7_obj = np.linalg.inv(self.Tbase(obs) @ Lg) @ self.obj_T(obs)
                 rl = self.cu_seg(obs, "lift", rg[1], {"T": Ll}, constraint=self.lin_axis(Lg, Ll),
                                  disable=["right_arm_link7", "attached_object"], exclude=[self.p["obj"]],
-                                 attach=self.held_spheres(T_l7_obj), dist=LIFT, check_start=False)
+                                 attach=self.held_spheres(T_l7_obj), dist=LIFT, check_start=False, straight=True)
                 if rl is not None:
                     out.append(rl[0])
                     self.log("grasp in + lift: cuRobo")
@@ -868,6 +976,22 @@ class Oracle(RegraspMixin):
                              disable=["right_arm_link7"], exclude=[self.p["obj"]], attach=self.held_spheres(T_l7_obj),
                              dist=float(Tup[2, 3] - Tc0[2, 3]), check_start=True) \
                 if Tup[2, 3] - Tc0[2, 3] > 0.01 else ({"joint_names": [], "q": []}, qa)
+            low_ok = self.container(obs, self.obj_T(obs)[:3, 3]) if ru is None else None
+            for dz in (0.0, 0.08, 0.16):
+                # straight up as one checked line; a tilted hand does not reach the full height (12-16 PLC-1 L10): lower,
+                # but the object's bottom 5 cm over the basket rim
+                T_ = Tup.copy()
+                T_[2, 3] -= dz
+                if ru is not None or dz and (low_ok is None or
+                                             self.obj_T(obs)[2, 3] + T_[2, 3] - Tc0[2, 3] - 0.5 * float(sz[2]) < low_ok[4] + 0.05):
+                    break
+                ru = self.line_seg(obs, "carry_up", qa, self.l7(T_), float(T_[2, 3] - Tc0[2, 3]), [self.p["obj"]])
+                if ru is not None:
+                    Tup = T_
+            if ru is None and low_ok is not None:
+                rc = self.drive_clear_carry(obs, qa, None, self.l7(Tc), T_l7_obj)      # out of the basket in one path
+                if rc is not None:
+                    return [rc[0]]
             if ru is None:
                 # straight up blocked (shelf board above, GRS-3): back out horizontally towards the robot first
                 Tb = Tc0.copy()
@@ -887,6 +1011,9 @@ class Oracle(RegraspMixin):
                     rc = self.cu_seg(obs, "carry_free", ru[1], {"T": Lc}, exclude=[self.p["obj"]],
                                      attach=self.held_spheres(T_l7_obj),
                                      dist=float(np.linalg.norm(Tc[:3, 3] - Tup[:3, 3])) * 1.5)
+                # no path to the carry pose itself: any clear hand position near the body (12-16 PLC-1 L1 h1: the per-point
+                # path bent the torso forward, the head hit the shelf and the box turned 56 deg in the hand)
+                rc = self.drive_clear_carry(obs, ru[1], rc, Lc, T_l7_obj)
                 if rc is not None:
                     self.log(f"carry (cuRobo): tool {np.round(Tc0[:3, 3], 3).tolist()} -> "
                              f"{np.round(Tc[:3, 3], 3).tolist()}, held object offset {np.round(self.T_ho[:3, 3], 3).tolist()}")
@@ -909,6 +1036,84 @@ class Oracle(RegraspMixin):
         self.log(f"carry: tool {np.round(Tc0[:3, 3], 3).tolist()} -> {np.round(Tc[:3, 3], 3).tolist()} (base frame), "
                  f"worst {w:.4f}, held object offset {np.round(self.T_ho[:3, 3], 3).tolist()}")
         return [self.emit_path(good, float(np.linalg.norm(Tc[:3, 3] - Tc0[:3, 3])) * 1.5)] if good else []
+
+    def drive_hits(self, obs, qs, step=0.2, dyaw=20.0):
+        """per posture of qs: (deepest penetration (m) of the robot into the scene along the drive to the place stance, what
+        and where); base poses every step m / dyaw deg, the stance included; the held object is left out"""
+        pl = next((s for s in self.p.get("sites", []) if s.get("key") == "place"), None)
+        if pl is None or not qs:
+            return [(0.0, None)] * len(qs)
+        rows = self.base_rows(obs, pl["stance"], pl.get("route"), NAV_V_CARRY, NAV_W_CARRY)
+        keep, last = [], None
+        for r in rows:
+            if last is None or math.hypot(r[0] - last[0], r[1] - last[1]) >= step or abs(wrap_deg(r[2] - last[2])) >= dyaw:
+                keep.append(r)
+                last = r
+        keep.append(rows[-1])
+        qa = self.qnow(obs)
+        st = {k: qa[k] for k in qa if k.startswith(("torso_", "left_arm_joint", "right_arm_joint"))}
+        objs = (obs.get("truth") or {}).get("objects") or {}
+        bases = [pose_T([x, y, 0, math.cos(math.radians(a) / 2), 0, 0, math.sin(math.radians(a) / 2)]).tolist() for x, y, a in keep]
+        # the chassis is the route planner's business (its spheres graze the floor-level cart frame)
+        r = self.cu.request({"cmd": "sweep", "qs": [dict(st, **{k: float(v) for k, v in q.items() if k in self.rob.arm + self.rob.torso})
+                                                    for q in qs], "bases": bases, "skip": ["base_link"],
+                             "obj_T": {n: pose_T(v).tolist() for n, v in objs.items()}, "exclude": [self.p["obj"]]}, timeout=120)
+        if not r.get("ok"):
+            self.log(f"carry: drive check not run ({r.get('status')})")
+            return [(0.0, None)] * len(qs)
+        return [(p, None if b is None else f"{l} at base {[round(float(v), 2) for v in keep[b]]}")
+                for p, l, b in zip(r["pen"], r["link"], r["base"])]
+
+    def drive_clear_carry(self, obs, q_up, rc, Lc, T_l7_obj):
+        """carry segment whose posture stays clear of the scene on the whole drive: cuRobo picks any torso lean for the
+        carry pose; leaning forward, the head ran into the storage bins at the shelf front and stopped the base 0.45 m
+        short (12-16 PLC-1 L1 / L11), or the hand already stood in the shelf front at the place stance. Other hand
+        positions near the body (object kept level) that are clear in the scene at the place stance, then on the drive"""
+        self.carry_turn = 0.0
+        hit, what = (9.9, "no path to the carry pose") if rc is None else self.drive_hits(obs, [rc[1]])[0]
+        if hit <= DRIVE_TOL:
+            return rc
+        self.log(f"carry: posture hits the scene by {hit:.3f} m on the drive ({what}), looking for another")
+        pl = next(st for st in self.p["sites"] if st.get("key") == "place")
+        h = math.radians(pl["stance"][2]) / 2
+        Tst = pose_T([pl["stance"][0], pl["stance"][1], 0, math.cos(h), 0, 0, math.sin(h)])
+        qa = self.qnow(obs)
+        objs = (obs.get("truth") or {}).get("objects") or {}
+        sph = self.held_spheres(T_l7_obj)
+        w = {"base_T": Tst.tolist(), "obj_T": {n: pose_T(v).tolist() for n, v in objs.items()}, "disable": [],
+             "start": dict({k: qa[k] for k in qa if k.startswith(("torso_", "left_arm_joint", "right_arm_joint"))},
+                           **{k: float(v) for k, v in (q_up if rc is None else rc[1]).items()}), "exclude": [self.p["obj"]], "attach": sph}
+        Tc = Lc @ self.rob.offs[self.gt]
+        for turns in ((0,), (90, -90), (180, 45, -45)):
+            lab, poses = [], []
+            for dy in turns:
+                a = math.radians(dy)
+                Rz = np.array([[math.cos(a), -math.sin(a), 0], [math.sin(a), math.cos(a), 0], [0, 0, 1.0]])
+                for x in (0.28, 0.20, 0.12):
+                    for y in (-0.18, -0.28, -0.38, -0.48):
+                        for dz in (0.0, 0.10):
+                            T = Tc.copy()
+                            T[:3, :3] = Rz @ Tc[:3, :3]
+                            T[:3, 3] = [x, y, Tc[2, 3] + dz]
+                            lab.append((dy, x, y, dz))
+                            poses.append(self.l7(T).tolist())
+            r = self.cu_ik(w, poses)
+            cand = [(l, {k: q[k] for k in self.rob.arm + self.rob.torso if k in q}) for l, ok, q in zip(lab, r.get("ok") or [], r.get("q") or []) if ok]
+            hits = self.drive_hits(obs, [c[1] for c in cand])
+            order = [i for i in sorted(range(len(cand)), key=lambda i: (max(hits[i][0], DRIVE_TOL), i)) if hits[i][0] < hit]
+            self.log(f"carry: hand turned {turns}: {len(cand)} of {len(poses)} clear at the place stance, "
+                     f"{sum(1 for h_ in hits if h_[0] <= DRIVE_TOL)} on the whole drive"
+                     + (f", best {hits[order[0]][0]:.3f} m ({hits[order[0]][1]})" if order else ""))
+            for i in order[:6]:
+                if hits[i][0] > DRIVE_TOL and turns[0] != 180:
+                    break                               # only a graze-free one before the last set
+                r = self.cu_seg(obs, "carry_clear", q_up, {"q": cand[i][1]}, exclude=[self.p["obj"]], attach=sph, dist=0.4,
+                                speed=0.5, timeout=20.0, attempts=8)
+                if r is not None:
+                    self.carry_turn = float(cand[i][0][0])
+                    self.log(f"carry: hand (turn, x, y, dz) {cand[i][0]}: deepest on the drive {hits[i][0]:.3f} m ({hits[i][1]})")
+                    return r
+        return rc
 
     def fk_check(self, obs):
         """URDF FK (base_link -> right_arm_link7) against the sim link7 pose: frames must agree"""
@@ -978,7 +1183,7 @@ class Oracle(RegraspMixin):
         return {"type": "orient"}
 
     def cu_seg(self, obs, seg, q_start, goal, constraint=None, disable=(), exclude=(), attach="keep",
-               dist=None, check_start=True, speed=None):
+               dist=None, check_start=True, speed=None, straight=False, timeout=8.0, attempts=4):
         """one cuRobo segment from q_start (arm + torso; the left arm / torso_joint4 as measured) to goal
         ({"T": link7 pose in base_link} | {"q": joints}); -> (action, final joints) or None (logged in the trace)"""
         if not self.cu_ready():
@@ -991,29 +1196,30 @@ class Oracle(RegraspMixin):
                "obj_T": {n: pose_T(v).tolist() for n, v in objs.items()}, "exclude": list(exclude),
                "goal": {"T": np.asarray(goal["T"]).tolist()} if "T" in goal else
                {"q": {k: float(v) for k, v in goal["q"].items() if k in self.rob.arm + self.rob.torso}},
-               "constraint": constraint, "disable": list(disable), "attach": attach, "check_start": check_start}
+               "constraint": constraint, "disable": list(disable), "attach": attach, "check_start": check_start,
+               "timeout": timeout, "attempts": attempts}
         tries = 1
         r = None
         if "right_arm_link7" in req["disable"]:
             # hand spheres on first: the target is out of the world, so only the basket wall / shelf can touch them
             # (12-08 PLC-3 L12-L14: with the hand off, the planned grasp put the wrist 4 cm into the cart wall and the
             # hand stopped 17 cm above the can)
-            r = self.cu.request(dict(req, disable=[d for d in req["disable"] if d != "right_arm_link7"]), timeout=90)
+            r = self.cu.request(dict(req, disable=[d for d in req["disable"] if d != "right_arm_link7"]), timeout=CU_PLAN_S)
             if r.get("ok"):
                 req = dict(req, disable=[d for d in req["disable"] if d != "right_arm_link7"])
             else:
                 tries += 1
                 r = None
         if r is None:
-            r = self.cu.request(req, timeout=90)
+            r = self.cu.request(req, timeout=CU_PLAN_S)
         if not r.get("ok") and check_start and "INVALID_START" in str(r.get("status")):
             # start touching something (contact, a sphere fit graze): plan anyway, the path itself is checked
-            r = self.cu.request(dict(req, check_start=False, attach="keep"), timeout=90)
+            r = self.cu.request(dict(req, check_start=False, attach="keep"), timeout=CU_PLAN_S)
             tries = 2
         if not r.get("ok") and constraint and "PARTIAL_POSE" in str(r.get("status")):
             # the actual start is a few mm off the constrained line / orientation (closed loop): unconstrained from
             # there (a short move from next to the line stays near it)
-            r = self.cu.request(dict(req, constraint=None, attach="keep", check_start=False), timeout=90)
+            r = self.cu.request(dict(req, constraint=None, attach="keep", check_start=False), timeout=CU_PLAN_S)
             tries += 1
         ok = bool(r.get("ok"))
         self.log(f"curobo {seg}: {'ok' if ok else 'FAILED ' + str(r.get('status'))} in {r.get('t_plan')} s"
@@ -1022,11 +1228,52 @@ class Oracle(RegraspMixin):
                          "world": r.get("world"), "constraint": (constraint or {}).get("type")})
         if not ok:
             self.cu_fail = getattr(self, "cu_fail", 0) + 1
-            return None
+            return (self.line_seg(obs, seg, q_start, goal["T"], dist, exclude) or None) if straight else None
         keys = [k for k in r["names"] if k in self.rob.arm + self.rob.torso]
         idx = [r["names"].index(k) for k in keys]
         qs = [{k: float(row[i]) for k, i in zip(keys, idx)} for row in r["q"]]
+        if straight:
+            # next to the target the move has to be a line: the unconstrained retry above went 7 cm sideways in the basket
+            # (the target is out of the world there) and swept the box away (12-17 PLC-1 L12)
+            P_ = np.array([self.rob.U_l7(q)[:3, 3] for q in qs[::3] + [qs[-1]]])
+            u = P_[-1] - P_[0]
+            n_ = float(np.linalg.norm(u))
+            dev = 0.0 if n_ < 1e-6 else float(np.linalg.norm((P_ - P_[0]) - np.outer((P_ - P_[0]) @ u / n_ ** 2, u), axis=1).max())
+            if dev > LINE_DEV:
+                self.log(f"curobo {seg}: path leaves the line by {dev:.3f} m, per-point straight move instead")
+                r_ = self.line_seg(obs, seg, q_start, goal["T"], dist, exclude)
+                if r_ is not None or dev > 2 * LINE_DEV:
+                    return r_
         return self.emit_cu(qs, dist, speed), qs[-1]
+
+    def line_q(self, obs, q_start, L_to, exclude=(), attach=None, dz=0.0, what=None):
+        """joints of a straight tool move by continuation IK from q_start to the link7 pose L_to (base frame): arm only,
+        then with the torso; None unless it stays on the line without joint jumps and (cuRobo spheres, hand and with
+        attach the held object included) out of the scene"""
+        q0 = dict(self.q_actual(obs), **{k: float(v) for k, v in q_start.items() if k in self.rob.arm + self.rob.torso})
+        Tb, objs = self.Tbase(obs), (obs.get("truth") or {}).get("objects") or {}
+        qa = self.qnow(obs)
+        left = {k: qa[k] for k in qa if k.startswith("left_arm_joint")}
+        for wt in (False, True):
+            qs, w = self.straight(obs, self.gt, self.rob.fk(self.gt, dict(self.rob.q_rest, **q0)),
+                                  np.asarray(L_to) @ self.rob.offs[self.gt], q0, with_torso=wt)
+            if not qs or w > 0.01 or self.last_jump > 0.15:
+                continue
+            r = self.cu.request({"cmd": "sweep", "qs": [dict(left, **q) for q in qs[::2] + [qs[-1]]], "bases": [Tb.tolist()],
+                                 "skip": ["base_link"], "exclude": list(exclude), "attach": attach,
+                                 "obj_T": {n: pose_T(v).tolist() for n, v in objs.items()}}, timeout=90)
+            pen = max(r.get("pen") or [9.9])
+            lk = (r.get("link") or [None])[int(np.argmax(r.get("pen") or [9.9]))]
+            if what:
+                self.log(f"{what}: straight per-point move{' with the torso' if wt else ''}: worst {w:.4f} m, into the scene {pen:.3f} m ({lk})")
+            if pen <= LINE_PEN:
+                return [{k: q[k] for k in self.rob.arm + self.rob.torso} for q in qs]
+        return None
+
+    def line_seg(self, obs, seg, q_start, L_to, dist, exclude=()):
+        """line_q as one segment: (action, final joints) or None"""
+        qs = self.line_q(obs, q_start, L_to, exclude, what=seg)
+        return None if qs is None else (self.emit_path(qs, dist or 0.1), qs[-1])
 
     def emit_cu(self, qs, dist=None, speed=None):
         """cuRobo path re-timed to the oracle's speeds (largest joint SPEED["arm"] rad/s, tool SPEED["straight"] m/s
@@ -1073,6 +1320,10 @@ class Oracle(RegraspMixin):
             Rc = np.eye(3) + math.sin(ang) * K + (1 - math.cos(ang)) * K @ K
             To_des[:3, :3] = Rc @ To[:3, :3]
             self.log(f"place: object tilted {math.degrees(ang):.1f} deg in the hand, levelled")
+        ct = math.radians(getattr(self, "carry_turn", 0.0))
+        if ct:                                # turned for the drive only: placed as it was grasped (12-16 PLC-2 L11: the jaw
+            Rz = np.array([[math.cos(ct), math.sin(ct), 0], [-math.sin(ct), math.cos(ct), 0], [0, 0, 1.0]])
+            To_des[:3, :3] = Rz @ To_des[:3, :3]      # lay across the slot and came down on the next can)
         # site xyz is the s5 object pose at rest (origin, bottom offset already in): + lift_z released it 5-8 cm up
         # (12-08 PLC-3 L1 can tipped from 8 cm, GRS-1 L1 apple)
         To_des[:3, 3] = tgt + np.array([0, 0, PLACE_ABOVE])
@@ -1083,6 +1334,7 @@ class Oracle(RegraspMixin):
         Tt_des = To_des @ np.linalg.inv(T_ho)
         Tt_pre = Tt_des.copy()
         Tt_pre[2, 3] += PLACE_PRE
+        self.place_obj_c, self.place_low, self.place_way_in, self.place_down_q = To_des[:3, 3].copy(), None, None, None
         Tbi = np.linalg.inv(self.Tbase(obs))
         keys = self.rob.arm + self.rob.torso
         best = None
@@ -1119,6 +1371,13 @@ class Oracle(RegraspMixin):
             if rp is None and back:
                 rp = self.cu_seg(obs, "pre_place_js", self.q_actual(obs), {"q": back[-1]}, exclude=[self.p["obj"]],
                                  attach=sph)
+            side_rel = abs(float(Tt_des[:3, self.release_axis()][2])) < 0.7
+            if rp is None or (w > 0.02 and not side_rel):
+                # no path to the pre-place, or none straight down from it (12-16 PLC-1 L0: the hand came down 8-13 cm off
+                # the line and grazed the board above)
+                alt = self.place_alternatives(obs, Tt_des, sph)
+                if alt is not None:
+                    rp, Tt_des, Tt_pre = alt
         if rp is not None:
             out = [rp[0]]
         else:
@@ -1133,6 +1392,112 @@ class Oracle(RegraspMixin):
         self.log(f"place: pre IK err {pe:.4f} m, down worst {w:.4f}, target {np.round(tgt, 3).tolist()}")
         return out
 
+    def place_alternatives(self, obs, Tt_des, sph):
+        """pre-place blocked: a hand pointing down 10 cm above the target deep in a shelf has its forearm in the board /
+        items above (12-16 PLC-1 L1 / L10-L12). Lower pre-place heights and the hand (with the object) turned about the
+        vertical, the first whose pre-place and place poses both have a collision-free IK and a planned path"""
+        Tbi = np.linalg.inv(self.Tbase(obs))
+        cand = []
+        for h in PLACE_PRE_LOW:
+            for dy in (0, 30, -30, 60, -60, 90, -90, 120, -120, 150, -150, 180):
+                a = math.radians(dy)
+                Rz = np.array([[math.cos(a), -math.sin(a), 0], [math.sin(a), math.cos(a), 0], [0, 0, 1.0]])
+                Td = Tt_des.copy()
+                Td[:3, :3] = Rz @ Tt_des[:3, :3]
+                c = self.place_obj_c                          # turn about the object, not about the tool
+                Td[:3, 3] = c + Rz @ (Tt_des[:3, 3] - c)
+                Tp = Td.copy()
+                Tp[2, 3] += h
+                cand.append((h, dy, Td, Tp))
+        qa = self.qnow(obs)
+        objs = (obs.get("truth") or {}).get("objects") or {}
+        w = {"cmd": "ik", "base_T": self.Tbase(obs).tolist(), "obj_T": {n: pose_T(v).tolist() for n, v in objs.items()},
+             "start": {k: qa[k] for k in qa if k.startswith(("torso_", "left_arm_joint", "right_arm_joint"))},
+             "exclude": [self.p["obj"]], "disable": []}
+        # the held object rests on / near the shelf at the place pose: its spheres stay off for that check
+        rp = self.cu_ik(dict(w, attach=sph), [self.l7(Tbi @ c[3]).tolist() for c in cand])
+        rd = self.cu_ik(dict(w, attach=None), [self.l7(Tbi @ c[2]).tolist() for c in cand])
+        keys = self.rob.arm + self.rob.torso
+        q_now = self.q_actual(obs)                 # the planner's joints leave torso_joint4 out (locked): as measured
+        ok = [c + (dict(q_now, **{k: q[k] for k in keys if k in q}),) for c, a, b, q in
+              zip(cand, rp.get("ok") or [], rd.get("ok") or [], rd.get("q") or []) if a and b]
+        self.log(f"place: pre-place 10 cm up blocked or no straight way down, {len(ok)} of {len(cand)} lower / turned hand poses are clear: "
+                 f"{[(c[0], c[1]) for c in ok[:6]]}")
+        # first to an entry pose in front of the shelf (hand as at the target), then straight in with the orientation
+        # held; a single unconstrained path in tilts the object under the board (12-16 PLC-1 L0), so it comes second
+        t_end = time.time() + PLACE_ALT_S
+        ent = []
+        for h, dy, Td, Tp, q_d in ok[:8]:
+            Tb = Tbi @ Tp
+            for x_in in (0.42, 0.34):
+                for up in (0.0, 0.04):
+                    Te = Tb.copy()
+                    Te[0, 3], Te[2, 3] = min(Te[0, 3], x_in), Te[2, 3] + up
+                    ent.append((h, dy, Td, Tp, Tb, Te, x_in, q_d))
+        re = self.cu_ik(dict(w, attach=sph), [self.l7(e[5]).tolist() for e in ent]) if ent else {}
+        ent = [e + (dict(q_now, **{k: q[k] for k in keys if k in q}),) for e, k, q in zip(ent, re.get("ok") or [], re.get("q") or []) if k]
+        # nearest posture first: a half turn of the wrist in front of the shelf seldom has a path
+        ent.sort(key=lambda e: max(abs(v - qa.get(k, v)) for k, v in e[8].items()))
+        self.log(f"place: {len(ent)} clear entry poses in front of the shelf: "
+                 f"{[(e[0], e[1], e[6], round(max(abs(v - qa.get(k, v)) for k, v in e[8].items()), 2)) for e in ent[:8]]}")
+        n_ln, q_cmd, obj = 0, dict(self.qcmd), [self.p["obj"]]
+        ways = []
+        for h, dy, Td, Tp, Tb, Te, x_in, q_d, q_e in ent:
+            # the whole way from the entry on is a line in, a line down: both checked first (cheap), then one path to it.
+            # Backwards from the place posture first (the tight end picks the elbow), then forwards from the entry posture
+            up = self.line_q(obs, q_d, self.l7(Tb), obj)
+            bk = self.line_q(obs, up[-1], self.l7(Te), obj, sph) if up else None
+            if bk:
+                ways.append((h, dy, Td, Tp, Tb, Te, x_in, bk[-1], bk[::-1][1:] + [up[-1]], up[::-1][1:] + [q_d]))
+            in_ = self.line_q(obs, q_e, self.l7(Tb), obj, sph)
+            dn = self.line_q(obs, in_[-1], self.l7(Tbi @ Td), obj) if in_ else None
+            if dn:
+                ways.append((h, dy, Td, Tp, Tb, Te, x_in, q_e, in_, dn))
+        far = lambda q: max(abs(v - qa.get(k, v)) for k, v in q.items())
+        ways.sort(key=lambda w_: far(w_[7]))
+        self.log(f"place: {len(ways)} ways straight in and down (height, turn, entry x, joint move to it): "
+                 f"{[(w_[0], w_[1], w_[6], round(far(w_[7]), 2)) for w_ in ways[:8]]}")
+        for h, dy, Td, Tp, Tb, Te, x_in, q_e, q_in, q_dn in ways:
+            if time.time() > t_end:
+                break
+            n_ln += 1
+            r1 = self.cu_seg(obs, "shelf_entry", self.q_actual(obs), {"q": q_e}, exclude=obj,
+                             attach=sph, dist=0.4, speed=0.5, timeout=20.0, attempts=8)
+            if r1 is None:
+                continue
+            a_in = self.emit_path(q_in, float(np.linalg.norm(Tb[:3, 3] - Te[:3, 3])))
+            i_ = [a_in["joint_names"].index(k) for k in r1[0]["joint_names"]]
+            self.place_low, self.place_down_q = h, q_dn
+            self.place_way_in = {"joint_names": r1[0]["joint_names"], "q": r1[0]["q"] + [[row[i] for i in i_] for row in a_in["q"]]}
+            self.log(f"place: through an entry pose at x {x_in} m, pre-place {h:.3f} m above the target, hand turned {dy} deg")
+            return (self.place_way_in, q_in[-1]), Td, Tp
+        self.log(f"place: no path to the entry of {n_ln} of these ways")
+        self.qcmd = q_cmd                                       # planned but unused segments set the command posture
+        for h, dy, Td, Tp, Tb, Te, x_in, q_d, q_e in ent[:8]:
+            if time.time() > t_end:
+                break
+            r1 = self.cu_seg(obs, "shelf_entry", self.q_actual(obs), {"q": q_e}, exclude=obj, attach=sph, dist=0.4, speed=0.5)
+            r2 = None if r1 is None else self.cu_seg(
+                obs, "shelf_in", r1[1], {"T": self.l7(Tb)}, constraint={"type": "orient"}, exclude=obj, attach=sph,
+                dist=float(np.linalg.norm(Tb[:3, 3] - Te[:3, 3])), timeout=20.0)
+            if r2 is None:
+                continue
+            self.place_low = h
+            self.place_way_in = {"joint_names": r1[0]["joint_names"], "q": r1[0]["q"] + r2[0]["q"]}
+            self.log(f"place: cuRobo through an entry pose at x {x_in} m, pre-place {h:.3f} m above the target, hand turned {dy} deg")
+            return (self.place_way_in, r2[1]), Td, Tp
+        for h, dy, Td, Tp, _ in ok[:6]:
+            if time.time() > t_end:
+                break
+            r = self.cu_seg(obs, "pre_place_low", self.q_actual(obs), {"T": self.l7(Tbi @ Tp)}, exclude=[self.p["obj"]],
+                            attach=sph, dist=0.6, speed=0.5)
+            if r is not None:
+                self.place_low, self.place_way_in = h, r[0]
+                self.log(f"place: pre-place {h:.3f} m above the target, hand turned {dy} deg")
+                return r, Td, Tp
+        self.qcmd = q_cmd
+        return None
+
     def do_place_in_cu(self, obs):
         """cuRobo: down (linear, hand + held object spheres off), release, side retreat / up (linear, hand off, object
         released), home (joint goal, world on); a segment cuRobo cannot plan falls back to the per-point IK move"""
@@ -1144,9 +1509,11 @@ class Oracle(RegraspMixin):
         To = self.obj_T(obs)
         sph = self.held_spheres(np.linalg.inv(self.Tbase(obs) @ L_from) @ To)
         obj = [self.p["obj"]]
-        rd = self.cu_seg(obs, "place_down", qa, {"T": Ld}, constraint=self.lin_axis(L_from, Ld),
+        dq = getattr(self, "place_down_q", None)
+        rd = (self.emit_path(dq, PLACE_PRE), dq[-1]) if dq else self.cu_seg(
+            obs, "place_down", qa, {"T": Ld}, constraint=self.lin_axis(L_from, Ld),
                          disable=["right_arm_link7", "attached_object"], exclude=obj, attach=sph, dist=PLACE_PRE,
-                         check_start=False)
+                         check_start=False, straight=True)
         if rd is None:
             return None
         out = [rd[0]]
@@ -1175,20 +1542,30 @@ class Oracle(RegraspMixin):
                 out.append(rb[0])
                 q_from, T_from = rb[1], Tt_back
         Tt_up = T_from.copy()
+        low = None if side_rel else getattr(self, "place_low", None)      # side release: backed out already
         Tt_up[2, 3] += UP
         if not side_rel:
             out.append(self.hand(self.gt, "open", 0.5))
-        # up: per-point straight first as well (same reason), cuRobo when it is not reachable
-        q2, w2 = self.straight(obs, self.gt, Tbi @ T_from, Tbi @ Tt_up, q_from)
-        ru = (self.emit_path([{k: q[k] for k in self.rob.arm} for q in q2], UP * (1.0 if side_rel else 3.0)),
-              q2[-1]) if q2 and w2 < STRAIGHT_REL_TOL else None
-        if ru is None:
-            Lf, Lu = self.l7(Tbi @ T_from), self.l7(Tbi @ Tt_up)
-            ru = self.cu_seg(obs, "up", q_from, {"T": Lu}, constraint=self.lin_axis(Lf, Lu),
-                             exclude=obj, attach=None, dist=UP * (1.0 if side_rel else 3.0), check_start=False)
-        if ru is None:
+        if low is not None:
+            # out from under the board the way the hand came in (clear by construction), slowly past the released object
+            ru, w2 = None, 0.0
+            for act, f_ in ((rd[0], 2), (self.place_way_in, 1)):
+                rows = [row for row in reversed(act["q"]) for _ in range(f_)]
+                out.append({"joint_names": act["joint_names"], "q": rows})
+                ru = (None, dict(rd[1] if ru is None else ru[1], **dict(zip(act["joint_names"], rows[-1]))))
+            self.qcmd.update(ru[1])
+        else:
+            # up: per-point straight first as well (same reason), cuRobo when it is not reachable
+            q2, w2 = self.straight(obs, self.gt, Tbi @ T_from, Tbi @ Tt_up, q_from)
             ru = (self.emit_path([{k: q[k] for k in self.rob.arm} for q in q2], UP * (1.0 if side_rel else 3.0)),
-                  q2[-1]) if q2 else (None, q_from)
+                  q2[-1]) if q2 and w2 < STRAIGHT_REL_TOL else None
+            if ru is None:
+                Lf, Lu = self.l7(Tbi @ T_from), self.l7(Tbi @ Tt_up)
+                ru = self.cu_seg(obs, "up", q_from, {"T": Lu}, constraint=self.lin_axis(Lf, Lu),
+                                 exclude=obj, attach=None, dist=UP * (1.0 if side_rel else 3.0), check_start=False)
+            if ru is None:
+                ru = (self.emit_path([{k: q[k] for k in self.rob.arm} for q in q2], UP * (1.0 if side_rel else 3.0)),
+                      q2[-1]) if q2 else (None, q_from)
         if ru[0] is not None:
             out.append(ru[0])
         home = {k: v for k, v in self.home.items() if k in self.rob.arm + self.rob.torso}

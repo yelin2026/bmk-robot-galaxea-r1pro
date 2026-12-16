@@ -14,6 +14,7 @@ requests
    "disable": [link names] (no world collision for them), "attach": [[x,y,z,r] ...] | null | "keep",
    "check_start": bool, "attempts": int}
      -> {"ok", "status", "names", "q": rows (interpolation_dt), "dt", "t_plan"}
+  {"cmd": "sweep", "qs": [{joint: rad}], "bases": [4x4], "obj_T", "exclude", "skip": [links]} -> {"pen", "link", "base"}
   {"cmd": "quit"}
 """
 from __future__ import annotations
@@ -91,7 +92,7 @@ class Server:
         base_T = np.asarray(req["base_T"], float)
         obj_T = {k: np.asarray(v, float) for k, v in (req.get("obj_T") or {}).items()}
         excl = sorted(req.get("exclude") or [])
-        key = (np.round(base_T, 3).tobytes(), tuple(excl),
+        key = (np.round(base_T, 3).tobytes(), tuple(excl), float(req.get("radius", 1.8)),
                tuple((k, np.round(v, 3).tobytes()) for k, v in sorted(obj_T.items())))
         if key != self.world_key:
             w = self.sg.world(base_T, obj_T, exclude=excl, radius=float(req.get("radius", 1.8)))
@@ -207,6 +208,50 @@ class Server:
         self.world_key = None
         return {"ok": True, "t": round(time.time() - t0, 2), "scene": self.sg.summary()}
 
+    def sweep(self, req):
+        """postures "qs" at base poses "bases" (4x4 world base_link): deepest world penetration (m) per posture over all
+        bases, the link and the base index it happens at; links in "skip" not counted, the held object only with "attach".
+        The world is built once per group of bases within GROUP_M of each other, the robot's spheres are moved instead"""
+        import torch
+        from curobo.geom.sdf.world import CollisionQueryBuffer
+        GROUP_M = 0.7
+        self._lock(req["qs"][0])
+        if req.get("attach"):
+            self.attached = self.ta.to_device(np.asarray(req["attach"], np.float32))
+            self.mg.attach_spheres_to_robot(sphere_tensor=self.attached)
+        q = self.ta.to_device([[float(qd.get(j, 0.0)) for j in self.names] for qd in req["qs"]])
+        sp = self.mg.kinematics.get_state(q).link_spheres_tensor.view(len(q), -1, 4).clone()
+        kc = self.mg.kinematics.kinematics_config
+        idx = kc.link_sphere_idx_map
+        names = {int(i): n for n, i in kc.link_name_to_idx_map.items()}
+        off = torch.zeros(sp.shape[1], dtype=torch.bool, device=sp.device)
+        for l in list(req.get("skip") or []) + ([] if req.get("attach") else ["attached_object"]):
+            if l in kc.link_name_to_idx_map:
+                off |= idx == kc.link_name_to_idx_map[l]
+        sp[:, off, 3] = -10.0
+        B = [np.asarray(b, float) for b in req["bases"]]
+        left = list(range(len(B)))
+        worst = [(0.0, None, None)] * len(q)
+        wc = self.mg.world_coll_checker
+        while left:
+            c = B[left[len(left) // 2 if len(left) == len(B) else 0]]
+            grp = [i for i in left if np.linalg.norm(B[i][:2, 3] - c[:2, 3]) <= GROUP_M]
+            left = [i for i in left if i not in grp]
+            self._world(dict(req, base_T=c, radius=float(req.get("radius", 1.4)) + GROUP_M))
+            for i in grp:
+                T = self.ta.to_device(np.linalg.inv(c) @ B[i])
+                x = sp.clone()
+                x[..., :3] = sp[..., :3] @ T[:3, :3].T + T[:3, 3]
+                x = x.view(len(q), 1, -1, 4).contiguous()
+                buf = CollisionQueryBuffer.initialize_from_shape(x.shape, self.ta, wc.collision_types)
+                d = wc.get_sphere_distance(x, buf, self.ta.to_device([1.0]), self.ta.to_device([0.0])).view(len(q), -1)
+                m, k = d.max(dim=1)
+                for n_ in range(len(q)):
+                    if float(m[n_]) > worst[n_][0]:
+                        worst[n_] = (float(m[n_]), names.get(int(idx[k[n_]]), "?"), i)
+        return {"ok": True, "pen": [round(w[0], 4) for w in worst], "link": [w[1] for w in worst],
+                "base": [w[2] for w in worst]}
+
     def probe(self, req):
         """collisions of joint configurations against the current world: per q the deepest sphere penetrations
         [(link, obstacle, depth m)] (negative depth = clearance; spheres of disabled links skipped) + self-collision"""
@@ -293,6 +338,9 @@ class Server:
 
 
 # ---------------------------------------------------------------------------------------------------- client
+MAX_RESTARTS = 4
+
+
 class PlannerClient:
     """the oracle's handle on the planner process (started at once, init runs in the background while Isaac loads)"""
 
@@ -307,20 +355,24 @@ class PlannerClient:
         env["PYTHONPATH"] = str(ROOT)
         env.pop("PYTHONHOME", None)
         self.err = open(log_path, "a") if log_path else subprocess.DEVNULL
-        self.p = subprocess.Popen([python, "-u", "-m", "bmk_robot_galaxea_r1pro.curobo_planner"], cwd=str(ROOT), env=env,
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err, text=True, bufsize=1)
+        self._spawn = lambda: subprocess.Popen(
+            [python, "-u", "-m", "bmk_robot_galaxea_r1pro.curobo_planner"], cwd=str(ROOT), env=env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err, text=True, bufsize=1)
+        self.p = self._spawn()
         self.lock = threading.Lock()
         self.n = 0
         self.ready = None
         self.init_res = None
         self.torso_limits = torso_limits
         self.ee = ee
+        self.restarts, self.last_attach = 0, None
         self._init_thread = threading.Thread(target=self._init, args=(urdf, usd, lock), daemon=True)
         self._init_thread.start()
 
     def _init(self, urdf, usd, lock):
-        self.init_res = self.request({"cmd": "init", "urdf": urdf, "usd": usd, "lock": lock or {},
-                                      "torso_limits": self.torso_limits, "ee": self.ee}, timeout=600)
+        self._init_req = {"cmd": "init", "urdf": urdf, "usd": usd, "lock": lock or {},
+                          "torso_limits": self.torso_limits, "ee": self.ee}
+        self.init_res = self.request(self._init_req, timeout=600)
         self.ready = bool(self.init_res.get("ok"))
 
     def wait_ready(self, timeout=600):
@@ -328,27 +380,43 @@ class PlannerClient:
         return bool(self.ready)
 
     def request(self, req, timeout=120):
+        """a request over its timeout ends the planner process; the next one starts it again (12-16 PLC-1 L11: one slow
+        carry plan on a busy GPU left the rest of the episode to the unchecked per-point paths)"""
         with self.lock:
             if self.p.poll() is not None:
-                return {"ok": False, "status": f"planner exited rc {self.p.returncode}"}
-            self.n += 1
-            req = dict(req, id=self.n)
-            self.p.stdin.write(json.dumps(req, default=_js) + "\n")
-            self.p.stdin.flush()
-            res = [None]
+                st = {"ok": False, "status": f"planner exited rc {self.p.returncode}"}
+                if req.get("cmd") == "init" or not self.ready or self.restarts >= MAX_RESTARTS:
+                    return st
+                self.restarts += 1
+                self.p = self._spawn()
+                if not self._send(self._init_req, 600).get("ok"):
+                    return st
+                if req.get("attach") == "keep":
+                    req = dict(req, attach=self.last_attach)
+            if req.get("attach", "keep") != "keep":
+                self.last_attach = req["attach"]
+            return self._send(req, timeout)
 
-            def rd():
-                res[0] = self.p.stdout.readline()
-            th = threading.Thread(target=rd, daemon=True)
-            th.start()
-            th.join(timeout)
-            if res[0] is None:
-                self.p.kill()
-                return {"ok": False, "status": f"planner timeout {timeout} s"}
-            try:
-                return json.loads(res[0])
-            except Exception:   # noqa: BLE001
-                return {"ok": False, "status": f"bad reply {res[0][:200]!r}"}
+    def _send(self, req, timeout):
+        self.n += 1
+        req = dict(req, id=self.n)
+        self.p.stdin.write(json.dumps(req, default=_js) + "\n")
+        self.p.stdin.flush()
+        res = [None]
+
+        def rd():
+            res[0] = self.p.stdout.readline()
+        th = threading.Thread(target=rd, daemon=True)
+        th.start()
+        th.join(timeout)
+        if res[0] is None:
+            self.p.kill()
+            self.p.wait(10)
+            return {"ok": False, "status": f"planner timeout {timeout} s"}
+        try:
+            return json.loads(res[0])
+        except Exception:   # noqa: BLE001
+            return {"ok": False, "status": f"bad reply {res[0][:200]!r}"}
 
     def close(self):
         try:
