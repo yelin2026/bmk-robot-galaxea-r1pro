@@ -23,7 +23,7 @@ R1.set_ee("gripper"); sv = RR.Solver(ASSETS + "/robot/galaxea_r1pro/r1pro/urdf/r
 def tool_R(yaw):
     c, s = math.cos(yaw), math.sin(yaw); ap_, cl = (np.array([0, 0, -1.]), np.array([c, s, 0.]) * C["cam"]) if C["mode"] == "down" else (np.array([c, s, 0.]), np.array([-s, c, 0.]) * C["cam"])
     return np.column_stack([np.cross(cl, ap_), cl, ap_])
-ctx = omni.usd.get_context(); ctx.open_stage(ASSETS + "/simready/scenes/real2sim/real2sim_3661b2fc1810463097fc1cd329c9887f/bmk_mw/genie_g2/background.usda")
+ctx = omni.usd.get_context(); ctx.open_stage(ASSETS + "/simready/scenes/real2sim/scene_798a54acd50446d094ec0aa1002ef19d/bmk_serve/genie_g2/background.usda")
 for _ in range(30): app.update()
 st = ctx.get_stage()
 for p in st.Traverse():

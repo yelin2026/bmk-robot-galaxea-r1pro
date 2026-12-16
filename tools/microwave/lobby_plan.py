@@ -8,7 +8,7 @@ from scipy.spatial import cKDTree
 import mw_plan as M
 from bmk_robot_galaxea_r1pro import serve_path as SP, r1pro as R1, r1pro_reach as RR
 O, U, V, TOP = np.array([.492, 5.579]), np.array([.899, -.438]), np.array([.438, .899]), .898
-SCENE = M.ASSETS + "/simready/scenes/real2sim/real2sim_3661b2fc1810463097fc1cd329c9887f/bmk_mw/genie_g2/background.usda"
+SCENE = M.ASSETS + "/simready/scenes/real2sim/scene_798a54acd50446d094ec0aa1002ef19d/bmk_serve/genie_g2/background.usda"
 MU = float(os.environ.get("MW_U", 3.43))
 MW_TURN = float(os.environ.get("MW_TURN", 0.))      # deg, the microwave turned on the counter (0 = parallel to its edge; > 0 counter-clockwise from above)
 def cworld(u, v): return O + u * U + v * V
