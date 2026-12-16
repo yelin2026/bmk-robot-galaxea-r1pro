@@ -15,7 +15,7 @@ SPOT = cworld(*[float(v) for v in os.environ.get('SPOT_UV', '3.70,.11').split(',
 def box_pts():
     u = np.arange(MU - .22, MU + .221, .01); v = np.arange(.236, .601, .01); z = np.arange(TOP, TOP + .253, .01); o = []
     for a, b, c in ((u, [v[0]], z), ([u[0], u[-1]], v, z), (u, v, [z[-1]])):
-        g = np.array(np.meshgrid(a, b, c, indexing="ij")).reshape(3, -1).T; o.append(np.c_[cworld(0, 0) + np.outer(g[:, 0], LP.U) + np.outer(g[:, 1], LP.V), g[:, 2]])
+        g = np.array(np.meshgrid(a, b, c, indexing="ij")).reshape(3, -1).T; t = math.radians(LP.MW_TURN); d = (g[:, :2] - [MU, MV]) @ SP.rot2(t).T; o.append(np.c_[cworld(MU, MV) + np.outer(d[:, 0], LP.U) + np.outer(d[:, 1], LP.V), g[:, 2]])
     return np.vstack(o)
 class Env(TP.Env):
     def __init__(self):
@@ -69,10 +69,12 @@ class Nav:
         q = self.P[(self.P[:, 2] > lo) & (self.P[:, 2] < hi)]; i = ((q[:, :2] - [self.X0, self.Y0]) / self.S).astype(int); k = ((i >= 0) & (i < self.N)).all(1); H = np.zeros((self.N, self.N), bool); H[i[k, 1], i[k, 0]] = True; return H
     def at(self, q): return float(self.F[int(round(q[2] / 360 * self.NY)) % self.NY, int((q[1] - self.Y0) / self.S), int((q[0] - self.X0) / self.S)])
     def layer(self, arm): self.F = np.minimum(self.FF['body'], self.FF['arm']) if arm else self.FF['body']
-    def route(self, A, B, need=.07):
+    def route(self, A, B, need=.07, wall=None):
+        """wall: a heading (deg) the base may not turn through, to force the other way round"""
         from scipy.sparse import coo_matrix
         from scipy.sparse.csgraph import dijkstra
         fr = self.F > need; cost = 1 + 7 * np.clip((.22 - self.F) / .15, 0, 1); K, J, I = fr.shape; nid = np.arange(K * J * I).reshape(K, J, I); ix = lambda q: (int(round(q[2] / 360 * self.NY)) % self.NY, int((q[1] - self.Y0) / self.S), int((q[0] - self.X0) / self.S)); a, b = ix(A), ix(B)
+        if wall is not None: k = int(round(wall / 360 * self.NY)); fr[[(k + z) % self.NY for z in (-1, 0, 1)]] = False
         for q in (a, b): fr[q] = True; fr[q[0], q[1]-1:q[1]+2, q[2]-1:q[2]+2] = True
         r, c, v = [], [], []
         for dk, dj, di, w in ((0, 0, 1, .04), (0, 1, 0, .04), (0, 1, 1, .0566), (0, 1, -1, .0566), (1, 0, 0, .05)):
@@ -97,7 +99,8 @@ class Nav:
             out.append(Wp[best]); i = best
         return {"pts": [[round(float(x), 3) for x in q] for q in out], "clear": round(min(seg(a, b) for a, b in zip(out, out[1:])), 3), "len": round(sum(math.dist(a[:2], b[:2]) for a, b in zip(out, out[1:])), 2)}
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(); ap.add_argument("open"); ap.add_argument("close"); ap.add_argument("table"); ap.add_argument("--out", required=True); a = ap.parse_args(); t0 = time.time(); init()
+    ap = argparse.ArgumentParser(); ap.add_argument("open"); ap.add_argument("close"); ap.add_argument("table"); ap.add_argument("--out", required=True)
+    ap.add_argument("--start", type=float, nargs=3, help="x y yaw (default: a free spot near the hub)"); ap.add_argument("--box", type=float, nargs=4, default=[-9, 9, -9, 9], help="x0 x1 y0 y1: where the base may stand at the table"); a = ap.parse_args(); t0 = time.time(); init()
     op, cl, tb = json.load(open(a.open))["open_cup"], json.load(open(a.close))["close"], json.load(open(a.table)); g = SP.MODELS["white"]; xyz, yaw = LP.mw_pose(MV, g); Tf = SP.front_frame(xyz, yaw); fy = math.degrees(math.atan2(Tf[1, 0], Tf[0, 0]))
     def world(s, back=0.): c, n = math.cos(math.radians(s[2])), math.sin(math.radians(s[2])); p = Tf @ np.array([s[0] - back * 1.0, s[1], 0, 1]); return [float(p[0]), float(p[1]), (s[2] + fy + 180) % 360 - 180]
     qr = OC.ready_q(ROB); print("ready postures", len(qr), "front frame yaw", round(fy, 2), flush=True)
@@ -110,7 +113,7 @@ if __name__ == "__main__":
     js = [("grasp", i, q, st, SPOT, TOP) for st in jobs for i, q in enumerate(qr)]
     seen, pl = set(), []
     for c in tb["cands"]:
-        if c["mode"] == "down" and c["clear"][0] > .025 and c["base_free"] > .10 and tuple(c["stance"]) not in seen: seen.add(tuple(c["stance"])); pl.append(c)
+        if c["mode"] == "down" and c["clear"][0] > .025 and c["base_free"] > .10 and tuple(c["stance"]) not in seen and a.box[0] < c["stance"][0] < a.box[1] and a.box[2] < c["stance"][1] < a.box[3]: seen.add(tuple(c["stance"])); pl.append(c)
     js += [("place", i, q, c["stance"], c["target"], tb["top"]) for c in pl[:40] for i, q in enumerate(qr)]
     print("grasp stances", len(jobs), "place", len(pl[:40]), "jobs", len(js), flush=True)
     with Pool(24, init) as p: R = [r for r in p.imap_unordered(half, js, 4) if r]
@@ -127,7 +130,7 @@ if __name__ == "__main__":
     def mix(q0, q1): return [{k: q0[k] + (q1[k] - q0[k]) * u / 40 for k in q_ready} for u in range(41)]
     for n, q0, q1, b in (("ready>open", q_ready, op["q0"], P1), ("cup_end>close", op["q1"], cl["q0"], P2), ("cup_end>close at P1", op["q1"], cl["q0"], P1), ("close_end>ready", cl["q1"], q_ready, P2)): m = mix(q0, q1); print("posture", n, worst(m, b, 2), "self", round(max(ROB.self_near(dict(ROB.q_rest, **q)) for q in m[::2]), 4), flush=True)
     N = Nav(E_.P); rt = {}; N.layer(True); free = [(N.at([x, y, fy]), x, y) for x in np.arange(hub[0] - 1.6, hub[0] + .5, .08) for y in np.arange(hub[1] - 1.6, hub[1] + .1, .08) if math.dist((x, y), hub[:2]) > .8]
-    free = sorted((f for f in free if f[0] > .10), key=lambda f: -min(f[0], .25) + .1 * math.dist(f[1:], hub[:2])); start = [round(float(free[0][1]), 3), round(float(free[0][2]), 3), round(fy, 2)]; print("start", start, round(free[0][0], 3))
+    free = sorted((f for f in free if f[0] > .10), key=lambda f: -min(f[0], .25) + .1 * math.dist(f[1:], hub[:2])); start = [round(float(free[0][1]), 3), round(float(free[0][2]), 3), round(fy, 2)]; start = a.start or start; print("start", start, "base", round(E_.base_free(start), 3), "robot", worst([q_ready], start))
     fine = lambda P_: [q for p, r in zip(P_, P_[1:]) for q in lerp(p, r, max(2, int(max(math.dist(p[:2], r[:2]) / .03, abs(p[2] - r[2]) / 4))))]
     for n, x, y, q in (("start>hub", start, hub, q_ready), ("hub>open", hub, S1, op["q0"]), ("open>hub", S1, hub, op["q1"]), ("hub>close", hub, S2, cl["q0"]), ("close>hub", S2, hub, cl["q1"]), ("hub>grasp", hub, A["stance"], q_ready), ("grasp>place", A["stance"], B["stance"], None)):
         N.layer(q is q_ready or q is None); r = rt[n] = next((z for z in (N.route(x, y, nd) for nd in (.14, .11, .08)) if z), None)

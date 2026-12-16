@@ -6,7 +6,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 import lobby_plan as LP
 from lobby_plan import M, SP, R1, RR
-TABLES = {"coffee": ((1.26, 2.11), .38), "round": ((-2.47, 5.54), .7446)}
+TABLES = {"coffee": ((1.26, 2.11), .38), "round": ((-2.47, 5.54), .7446), "round2": ((-3.58, 3.50), .7473)}      # round2: the second white table, next to the plant, with the tissue holder
 GRASP_Z = .050                            # tool height above the cup's foot
 
 

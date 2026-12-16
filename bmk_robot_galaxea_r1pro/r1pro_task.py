@@ -258,6 +258,8 @@ def build_layout(ctx, task: TaskSpec, layout: Layout, scene: SceneMeta, assets: 
                            f"{GT.slug(p.name)}_{name}")
     instr_en = (task.instructions_en or [task.task_id])[0]
     instr_zh = (task.instructions_zh or [instr_en])[0]
+    own = layout.params.get("instruction") or {}          # layouts of one task may name different places
+    instr_en, instr_zh = own.get("en") or instr_en, own.get("zh") or instr_zh
     start = (layout.robot_xy[0], layout.robot_xy[1], layout.robot_yaw_deg)
     info = {"task_id": task.task_id, "layout": layout.name, "instruction_en": instr_en, "instruction_zh": instr_zh,
             "robot_xy": [float(start[0]), float(start[1])], "robot_yaw_deg": float(start[2]),

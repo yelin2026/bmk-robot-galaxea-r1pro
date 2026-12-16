@@ -9,9 +9,11 @@ import mw_plan as M
 from bmk_robot_galaxea_r1pro import serve_path as SP, r1pro as R1, r1pro_reach as RR
 O, U, V, TOP = np.array([.492, 5.579]), np.array([.899, -.438]), np.array([.438, .899]), .898
 SCENE = M.ASSETS + "/simready/scenes/real2sim/real2sim_3661b2fc1810463097fc1cd329c9887f/bmk_mw/genie_g2/background.usda"
-MU = 3.43
+MU = float(os.environ.get("MW_U", 3.43))
+MW_TURN = float(os.environ.get("MW_TURN", 0.))      # deg, the microwave turned on the counter (0 = parallel to its edge; > 0 counter-clockwise from above)
 def cworld(u, v): return O + u * U + v * V
-def mw_pose(mv, g): return [*cworld(MU, mv), TOP + g['base_z'] + .001], math.degrees(math.atan2(U[1], U[0]))
+def mw_pose(mv, g): return [*cworld(MU, mv), TOP + g['base_z'] + .001], math.degrees(math.atan2(U[1], U[0])) + MW_TURN
+def spot_front(uv, mv, g): return (np.linalg.inv(SP.front_frame(*mw_pose(mv, g))) @ np.array([*cworld(*uv), 0, 1.]))[:2].tolist()
 _C = os.path.expanduser("~/scratch_lobby_mw/lobby_cloud.npz")
 def lobby_cloud():
     if not os.path.exists(_C):
@@ -30,8 +32,8 @@ class LWorld(M.World):
         P = lobby_cloud(); Q = P[:, :2] @ Ti[:2, :2].T + Ti[:2, 3]; k = (abs(Q[:, 0]) < 1.6) & (abs(Q[:, 1]) < 1.6) & (P[:, 2] > .05); env = np.c_[Q, P[:, 2]][k]
         from pxr import Usd
         st = Usd.Stage.Open(M.MW); body = M.own2world(M.sample(M.tris(st, st.GetPseudoRoot(), (M.DOOR,)), 60000))
-        g = np.mgrid[-mv + .005:.37:.01, -.45:.31:.01].reshape(2, -1).T
-        self.env = np.r_[env, body, np.c_[g, np.full(len(g), TOP)]]; self.cab = cKDTree(M.thin(self.env, .006)); self.front = -mv
+        g = np.mgrid[.005:.79:.01, MU - .31:min(MU + .45, 3.88):.01].reshape(2, -1).T; g = (O + np.outer(g[:, 1], U) + np.outer(g[:, 0], V)) @ Ti[:2, :2].T + Ti[:2, 3]
+        self.env = np.r_[env, body, np.c_[g, np.full(len(g), TOP)]]; self.cab = cKDTree(M.thin(self.env, .006)); self.vdir = self.Tf[:2, :2].T @ V; self.v0 = float((self.Tf[:2, 3] - O) @ V)      # counter depth of a front-frame point: v0 + xy . vdir
     TOUCH = {"grip_handle": 1, "pull": 1, "let_go": 1, "back_off": 1, "to_handle": 1, "push": 1, "inside": 1, "clear_door": 1, "shut": 1, "press": 1, "off_door": 1}
     def clear(self, ch, q, Tb, w, cup=None):
         worst = (9.0, ""); Rd = M.rz(math.radians(w["door"])); fr, _ = ch.fk_frames(q[None]); hinge = np.array(self.g["hinge"])
@@ -39,7 +41,7 @@ class LWorld(M.World):
             i, Tl = ch.link_frame_index(l); T = Tb @ fr[0, i] @ Tl
             if n == "f1": P = P + [0, w["jaw"], 0]
             if n == "f2": P = P - [0, w["jaw"], 0]
-            x = P @ T[:3, :3].T + T[:3, 3]; d = min(self.cab.query(x, distance_upper_bound=.3)[0].min(), .3); under = x[(x[:, 0] > self.front) & (x[:, 2] < TOP)]
+            x = P @ T[:3, :3].T + T[:3, 3]; d = min(self.cab.query(x, distance_upper_bound=.3)[0].min(), .3); under = x[(self.v0 + x[:, :2] @ self.vdir > 0) & (x[:, 2] < TOP)]
             if len(under): d = min(d, (under[:, 2] - TOP).min())
             if not (n in ("f1", "f2", "hand") and w["run"] in self.TOUCH):
                 y = x.copy(); y[:, :2] -= hinge; y = y @ Rd.T; y[:, :2] += hinge; d = min(d, self.door.query(y, distance_upper_bound=.3)[0].min())
@@ -124,7 +126,7 @@ def base_ok(wd, sts, need):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("what", nargs="?", default="split"); ap.add_argument("--model", default="black"); ap.add_argument("--mw-v", type=float, default=.42); ap.add_argument("--out", default=""); ap.add_argument("--alpha", type=float, default=SP.ALPHA)
     ap.add_argument("--cup", type=float, nargs=2, default=[-.02, .035]); ap.add_argument("--spot", type=float, nargs=2, default=[3.77, .16], help="u v"); ap.add_argument("--close", type=float, nargs=2, help="r yaw-factor"); a = ap.parse_args()
-    g = SP.MODELS[a.model]; wd = LWorld(a.mw_v, g); spot = [a.spot[1] - a.mw_v, MU - a.spot[0]]; xm = min(-.72, -a.mw_v - .30); R = {}
+    g = SP.MODELS[a.model]; wd = LWorld(a.mw_v, g); spot = spot_front(a.spot, a.mw_v, g); xm = min(-.72, -a.mw_v - .30); R = {}
     ST = [(x, y, w) for x in (xm, xm - .08, xm - .16) for y in (.12, .20, .28) for w in (0, 10, 20)]
     ST = base_ok(wd, [(x, y, w) for x in np.round(np.arange(-.68, -.97, -.04), 2) for y in ((-.12, -.04, .04, .12, .20, .28) if HEAD else (.04, .12, .20, .28)) for w in ((-40, -30, -20, -10, 0, 10, 20) if HEAD else (-10, 0, 10, 20))], .06); print("open stances with a free base", len(ST))
     if a.what in ("split", "open"): R["open_cup"] = search(wd, SP.open_part(a.alpha, g) + SP.cup_part(a.cup, spot, g), ST, cup_spot=spot, n_check=30, stop=.025)
