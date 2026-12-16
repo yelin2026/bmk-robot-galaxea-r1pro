@@ -103,6 +103,25 @@ def make_oracle(Oracle):
             self.path.q = dict(P.q)
             return obs
 
+        def tip_over(self, g):
+            """negative control: the cup is lifted, then turned on its side over the counter"""
+            cmd, z0 = next(g), None
+            while True:
+                obs = yield cmd
+                z = float(self.obj_T(obs)[2, 3])
+                z0 = z if z0 is None else z0
+                if z > z0 + .08:
+                    break
+                cmd = g.send(obs)
+            self.phase = "tip_over"
+            self.log(f"negative control: the cup is turned over, {z - z0:.3f} m above the counter")
+            j = os.environ.get("R1PRO_SERVE_TIP_JOINT") or "right_arm_joint7"
+            lo, hi = self.rob.lim[j] if hasattr(self.rob, "lim") else (-1.5, 1.5)
+            q = float(self.qnow(obs)[j])
+            yield self.emit_joints({j: q + 1.5 if hi - q > q - lo else q - 1.5}, speed=1.5, min_s=1.2)
+            for _ in range(8):
+                yield self.wait(.5)
+
         def cup_front(self, obs):
             s = self.p["serve"]
             Tf = SP.front_frame(s["art"]["xyz"], s["art"]["yaw_deg"])
@@ -138,7 +157,7 @@ def make_oracle(Oracle):
             To = self.obj_T(obs)
             self.log(f"cup on the counter at {np.round(self.cup_front(obs), 3).tolist()} (front frame) z {To[2, 3]:.3f}, planned {s['spot']}")
             self.phase = "to_close"
-            skip = os.environ.get("R1PRO_SERVE_SKIP") or ""      # negative controls: leave one step out (close | carry)
+            skip = os.environ.get("R1PRO_SERVE_SKIP") or ""      # negative controls: leave one step out (close | carry | tip)
             obs = yield from self.go(obs, rt["open>hub"])
             if skip == "close":
                 self.log("negative control: the door stays open")
@@ -154,6 +173,9 @@ def make_oracle(Oracle):
             obs = yield from self.go(obs, rt["close>hub"])
             if skip == "carry":
                 self.log("negative control: the cup stays on the counter")
+                return
+            if skip == "tip":
+                yield from self.tip_over(super().script(obs))
                 return
             yield from super().script(obs)
 

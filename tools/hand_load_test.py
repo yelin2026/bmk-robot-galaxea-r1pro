@@ -44,7 +44,7 @@ rob = st.DefinePrim("/World/Robot", "Xform"); rob.GetReferences().AddReference(a
 rx = UsdGeom.Xformable(rob); rx.ClearXformOpOrder()
 rx.AddTranslateOp(UsdGeom.XformOp.PrecisionDouble).Set(Gf.Vec3d(x0, y0, 0)); rx.AddRotateZOp().Set(yaw0)
 for _ in range(5): app.update()
-if a.no_hand:
+if a.no_hand and st.GetPrimAtPath("/World/Robot/right_hand"):      # the gripper build (r1pro_gripper.usda) has no hand to drop
     st.GetPrimAtPath("/World/Robot/right_hand").SetActive(False); st.GetPrimAtPath("/World/Robot/right_hand_mount").SetActive(False)
 if a.no_ground:
     st.GetPrimAtPath("/World/Ground").SetActive(False)

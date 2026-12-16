@@ -17,7 +17,7 @@ task USD only references it under /World/Robot (an Xform at the start x, y, yaw)
 - base virtual joints x / y / rz: OmniGibson R1Pro gains kp 1e7 / kd 1e5 (SI), max force 1000, max velocity 1.5 m/s
   and pi rad/s (OmniGibson robot.py:84-86); z / rx / ry locked by stiff drives at 0
 - torso / arm drives: OmniGibson kp 1e7 N m/rad, kd 1e5 (controller_base.py), max force = URDF effort limits (torso
-  100, arm 55 / 25 / 18 N m) x BODY_EFFORT_SCALE 3 (see there); USD angular stiffness is per degree -> x pi/180
+  100, arm 55 / 25 / 18 N m) x BODY_EFFORT_SCALE 3 (see there; gripper version: arms x1); USD angular stiffness is per degree -> x pi/180
 - every joint whose body was removed is dropped too (right_arm_link7/right_gripper_joint: PhysX takes a missing body as
   the world -> link7 pinned, the arm exploded)
 - hand drives: wuji-sim Isaac Lab values (Apache-2.0, (c) 2025 Wuji Technology; platforms/isaaclab.py,
@@ -69,6 +69,9 @@ OG_KP, OG_KD = 1.0e7, 1.0e5
 # torso_joint1 0.11 rad, a 90 deg yaw step 0.39 rad, still 0.17 rad 2 s later (saturated drive recovers slowly);
 # x3 and x10: 0.000 rad (hand_load_test.py T3, 12-07). The robot links have no gravity, so this only covers inertia.
 BODY_EFFORT_SCALE = 3.0
+# gripper version: the arms keep the URDF effort (55 / 25 / 18 N m), only the torso is scaled (user decision 2026-12-16).
+# At x3 the arm pressed a paper cup into a counter with 640 N and the cup flew 2.7 m when the fingers opened
+GRIPPER_ARM_EFFORT_SCALE = 1.0
 BASE_FORCE, BASE_VLIN, BASE_VROT_DEG = 1000.0, 1.5, 180.0
 # wuji-sim (Apache-2.0): torque limit (N m) and armature (kg m^2) per joint, model_overrides.toml
 WUJI_JOINT = {
@@ -323,8 +326,10 @@ def _finish_gripper(st, layer, rob, out, level) -> str:
             fmax = d.GetMaxForceAttr().Get() if d else None
             s = D2R if kind == "angular" else 1.0
             fmax = fmax if fmax and math.isfinite(fmax) else 100.0
-            if n.startswith(("torso_joint", "right_arm_joint", "left_arm_joint")):
+            if n.startswith("torso_joint"):
                 fmax *= BODY_EFFORT_SCALE
+            elif n.startswith(("right_arm_joint", "left_arm_joint")):
+                fmax *= GRIPPER_ARM_EFFORT_SCALE
             if n in G.FINGER_JOINTS:
                 drive(p, kind, G.FINGER_KP, G.FINGER_KD, G.FINGER_FORCE, target=G.OPEN_Q)
             else:
