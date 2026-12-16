@@ -5,6 +5,8 @@
 # evaluate_sim_bmk tools/r1pro/run_episode.py --scene <task USD> --truth --policy localhost:<port>, judged online with
 # the manifest's card / bindings / contract. MAP_FROM / MAP_TO rewrite the manifest's host paths (tools/g1_episode.sh).
 # env: SIM, EVAL_CODE, BMKGEN_CODE, MAP_FROM, MAP_TO, MAX_S (default: manifest t_max), VIDEO (default 1)
+# VIDEO=1 records the third-person view and the robot's head camera (VIDEO_SIZE, default 1280x960; VIDEO_FPS, default 15)
+# and joins them side by side, unscaled, into <out_dir>/episode.mp4 (12-16, asked by the user)
 set -uo pipefail
 MAN=$1; TASK=$2; W=$3; PORT=$4; POLICY=${5:-oracle}; GPU=${6:-0}
 SIM=${SIM:?sim root on this host (bin/geniesim-host-env.sh)}
@@ -29,7 +31,10 @@ for _ in $(seq 60); do grep -q "listening on" "$W/oracle.log" 2>/dev/null && bre
 if ! grep -q "listening on" "$W/oracle.log"; then
   echo "oracle server did not start" > "$W/preflight_failed"; tail -20 "$W/oracle.log" >> "$W/preflight_failed"; kill $SRV 2>/dev/null; exit 3
 fi
-VID=(); [ "${VIDEO:-1}" = 1 ] && VID=(--video "$W/video")
+VID=(); [ "${VIDEO:-1}" = 1 ] && VID=(--video "$W/video" --video-cams third,head --video-size "${VIDEO_SIZE:-1280x960}" --video-fps "${VIDEO_FPS:-15}")
+# the head camera's mount comes from the interface spec of this end effector
+case "$HAND_CFG" in *gripper*) IFACE=configs/r1pro_gripper_interface.yaml ;; *) IFACE=configs/r1pro_interface.yaml ;; esac
+[ -f "$EVAL_CODE/$IFACE" ] && VID+=(--interface "$EVAL_CODE/$IFACE")
 "$SIM/bin/geniesim-host-env.sh" env BMK_R1_VIDEO_CAMS="$VCAMS" BMK_GPU="$GPU" BMK_OUT="$W/hook" BMK_SPEC="$SPEC" BMK_CONTRACT="$CONTRACT" \
   BMK_BINDINGS="$(cat "$W/bindings.json")" \
   bash -c 'cd "$0" && exec python3 tools/r1pro/run_episode.py "$@"' \
@@ -37,4 +42,8 @@ VID=(); [ "${VIDEO:-1}" = 1 ] && VID=(--video "$W/video")
 echo $? > "$W/sim_rc"
 date +%s > "$W/end_epoch"
 kill $SRV 2>/dev/null
+if [ "${VIDEO:-1}" = 1 ] && [ -f "$W/video/frames.json" ]; then
+  "$SIM/bin/geniesim-host-env.sh" env SIM="$SIM" python3 "$PLUGIN_ROOT/tools/join_video.py" "$W/video" "$W/episode.mp4" >> "$W/sim.log" 2>&1 \
+    || echo "join_video failed, see sim.log"
+fi
 grep -E "RESULT_DIR|done:" "$W/sim.log" | tail -2
