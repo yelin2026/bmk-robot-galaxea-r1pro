@@ -30,7 +30,7 @@ if [ -f "$A/SHA256SUMS" ]; then
 else
   echo "WARNING: $A/SHA256SUMS missing: copy the benchmark's assets/ (with its SHA256SUMS) into the asset root"
 fi
-EXTRA=$( { ls -A "$A" | grep -vxE 'bmkgen_out|objects|robot|simready|SHA256SUMS'; ls -A "$A/robot" 2>/dev/null | grep -vx galaxea_r1pro | sed 's,^,robot/,'; } | tr '\n' ' ')
+EXTRA=$( { ls -A "$A" | grep -vxE 'bmkgen_out|objects|robot|simready|SHA256SUMS|\.bmk_installed'; ls -A "$A/robot" 2>/dev/null | grep -vx galaxea_r1pro | sed 's,^,robot/,'; } | tr '\n' ' ')
 [ -z "$EXTRA" ] || echo "NOTE: not part of the delivered benchmark, not used by these tasks: $EXTRA"
 i=0; fail=0
 for m in "${MANS[@]}"; do
