@@ -64,3 +64,10 @@ With the old 3x arm effort the arm pushed through what it touched; with the real
 - shelf: `place_alternatives`: entry pose in front of the shelf, line in, line down (6 / 3.5 cm), out the same way.
 - `PlannerClient` starts the planner again after a request over its timeout.
 Checks: `tools/curobo_offline.py` (no sim), the `drive_hits` / `line_q` lines of oracle.log (link and depth).
+
+## Liquid (`pour`, 12-16)
+`r1pro_pour.py`: the gripper holds a round filled container around its body, pours it, stands it back. Plan `kind: pour`
+with `pour` (bmkgen.primitives.pour_step, body grasp, + `src_c`, `lip_r`, `mouth_local`, `receiver`) and `pour_hint`
+{yaw, flip, dir}: the option s5 walked, tried first by the oracle. s5 and the oracle run the same search.
+The runner switches to GPU dynamics, 240 Hz and at most 20 position iterations
+when the task USD has a PhysxParticleSystem; particles are at `/World/Fluid/liquid/entity/Particles`.

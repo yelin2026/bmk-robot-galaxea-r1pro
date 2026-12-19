@@ -25,6 +25,8 @@ VCAMS=$(/usr/bin/python3.12 -c 'import json,sys; m=json.load(open(sys.argv[1]));
 printf '{"task": "%s", "policy": "%s", "scene": "%s", "max_s": %s, "gpu": "%s", "port": %s}\n' \
   "$TASK" "$POLICY" "$SCENE" "$MAX_S" "$GPU" "$PORT" > "$W/episode.json"
 date +%s > "$W/start_epoch"
+# the episode before on this port may still be shutting down (12-16: two acceptance runs lost to "address already in use")
+for _ in $(seq 60); do python3 -c "import socket,sys; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('0.0.0.0', int(sys.argv[1])))" "$PORT" 2>/dev/null && break; sleep 1; done
 "$SIM/bin/geniesim-host-env.sh" env SIM="$SIM" ASSETS_ROOT="$MAP_TO" CUROBO_GPU="$GPU" ${CUROBO_PYTHON:+CUROBO_PYTHON="$CUROBO_PYTHON"} ORACLE_CUROBO="${ORACLE_CUROBO:-1}" bash -c "cd '$BMKGEN_CODE' && exec env BMKGEN_CODE='$BMKGEN_CODE' python3 '$PLUGIN_ROOT/bmk_robot_galaxea_r1pro/oracle_server.py' --plan '$PLAN' --port $PORT --policy $POLICY --log '$W/oracle.jsonl'" > "$W/oracle.log" 2>&1 &
 SRV=$!
 for _ in $(seq 60); do grep -q "listening on" "$W/oracle.log" 2>/dev/null && break; kill -0 $SRV 2>/dev/null || break; sleep 1; done
@@ -41,7 +43,7 @@ case "$HAND_CFG" in *gripper*) IFACE=configs/r1pro_gripper_interface.yaml ;; *) 
   "$EVAL_CODE" --task "$TASK" --scene "$SCENE" --truth --hand-cfg "$HAND_CFG" --policy "127.0.0.1:$PORT" --max-s "$MAX_S" "${VID[@]}" > "$W/sim.log" 2>&1
 echo $? > "$W/sim_rc"
 date +%s > "$W/end_epoch"
-kill $SRV 2>/dev/null
+kill $SRV 2>/dev/null; wait $SRV 2>/dev/null
 if [ "${VIDEO:-1}" = 1 ] && [ -f "$W/video/frames.json" ]; then
   "$SIM/bin/geniesim-host-env.sh" env SIM="$SIM" python3 "$PLUGIN_ROOT/tools/join_video.py" "$W/video" "$W/episode.mp4" >> "$W/sim.log" 2>&1 \
     || echo "join_video failed, see sim.log"

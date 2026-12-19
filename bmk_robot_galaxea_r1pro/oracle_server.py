@@ -35,6 +35,9 @@ PRE_UP, LIFT, PLACE_PRE, PLACE_ABOVE, UP = 0.05, 0.12, 0.10, 0.015, 0.10
 STEP_M = 0.01                     # straight segments: IK every STEP_M
 CTRL_HZ = 30.0
 SPEED = {"arm": 0.9, "straight": 0.12}       # rad/s of the largest joint move, m/s of straight tool moves
+# torso to the held posture (pan_take): rad/s, s. At the arm speed (0.4 rad in 0.44 s) torso_joint1, which carries the whole
+# upper body, saturated its 300 N m drive, overshot 0.22 rad and rang for 1.6 s (12-17 room_sweep oracle_0 r1_states)
+TORSO_SPEED, TORSO_MIN_S = 0.3, 1.5
 STRAIGHT_REL_TOL = 0.03  # m: worst IK error accepted for the straight retreat / up after a release (cuRobo place in)
 PLACE_PRE_LOW = (0.06, 0.035)    # m: pre-place heights tried when PLACE_PRE is blocked from above (shelf board)
 CU_PLAN_S = 180           # s: one cuRobo plan (5-20 s alone, > 90 s seen on a GPU shared with other jobs)
@@ -53,7 +56,15 @@ CARRY_LOCAL = [0.28, -0.18, 1.05]  # tool point while driving, base_link frame (
 CARRY_TORSO = {"torso_joint1": 0.45, "torso_joint2": -0.4, "torso_joint3": 0.0, "torso_joint4": 0.0}  # OmniGibson high
 NAV_V_CARRY = 0.2                 # m/s and deg/s with an object in the hand (12-08: the Wuji top grasp let the can /
 NAV_W_CARRY = 25.0                # apple slip out at 0.3 m/s, 60 deg/s: PLC-3 L1 b, GRS-1 accept)
+LIQUID_V = float(os.environ.get("ORACLE_LIQUID_V", "0.08"))     # m/s (mean) of straight moves with a filled source in the hand
 VIA_UP, VIA_BACK = 0.20, 0.15
+PUSH_DOWN_M_S_DIST = 0.10         # tool_sweep: pre-stroke -> stroke start distance (r1pro_sweep PUSH_ABOVE_M)
+SWEEP_AGAIN = 2                   # tool_sweep: rounds of strokes for bits that did not get into the pan
+MISSED_M = 0.02                   # a bit whose centre is less than this past the pan's mouth is swept again
+LOST_TOOL_M = 0.07                # tool_sweep: the held tool's centre farther than this from the hand = dropped
+OVER_CLEAR_M = 0.09               # tool_sweep: held tool over the table while the arm changes posture (litter <= 8 cm)
+OVER_UP_M = 0.04                  # tool_sweep: between strokes the hand travels this far above the pre-stroke height
+SWEEP_SLOW = 2.0                  # tool_sweep stroke at SPEED["straight"] / SWEEP_SLOW (6 cm/s): the bit slides, not jumps
 CARRY_BACK = 0.22                 # m: held object backed out of a shelf before rising (board above)
 PRE_SHORT = (0.12, 0.08)          # shorter pre-grasp distances tried when cuRobo finds no collision-free pre-grasp
 CU_WAIT_S = 240.0                 # wait this long for the cuRobo planner's start-up (USD + warm-up ~35 s) at first use
@@ -128,6 +139,18 @@ class Robot:
         q, pe, re = ch.ik(T_base, q0=q0, joints=self.arm, extra_search=self.tsr, mode="pose", w_rot=0.3,
                           n_seeds=n_seeds, q_rest=self.q_rest)
         return q, pe, math.degrees(re)
+
+    torso_fix = None
+
+    def fix_torso(self, t):
+        """plan["torso_fix"] {torso joint: rad}: the torso stays there, every IK moves the arm only (the left hand holds
+        something while the right one works, r1pro_left.py)"""
+        if t:
+            from bmk_robot_galaxea_r1pro import r1pro_reach as RR
+            self.torso_fix = {k: float(v) for k, v in t.items()}
+            self.q_rest.update(self.torso_fix)
+            self.tsr = {}
+            self.sv = RR.Solver(self.urdf, self.torso_fix)
 
     def ik_safe(self, gtype, T_base, support_z=None, ceiling_z=None, q_free=None, wall_fn=None):
         """IK with the s5 body-clearance rules (bmk_robot_galaxea_r1pro/r1pro_reach.Solver: knee behind the chassis front, elbow
@@ -246,6 +269,7 @@ class Robot:
         pulled to the previous joints -> no branch jumps (12-07 GRS-1 o4: random-seed IK every 1 cm jumped 1.2-1.8 rad
         and knocked the apple off the table)"""
         ch = self.chain(gtype)
+        with_torso = with_torso and not self.torso_fix
         q, pe, re = ch.ik(T_base, q0=q_prev, joints=self.arm + (self.torso[:3] if with_torso else []),
                           extra_search=None, mode="pose", w_rot=0.3, n_seeds=1, q_rest=q_prev)
         return q, pe, math.degrees(re)
@@ -350,11 +374,14 @@ class Oracle(RegraspMixin):
 
     def emit_path(self, qs, dist_m):
         keys = sorted(qs[0])
-        dur = max(0.5, dist_m / SPEED["straight"])
+        # liquid in the hand: no velocity step at either end of a move, and slower (peak 1.5 x the mean)
+        pour = self.p.get("kind") == "pour" and getattr(self, "gt", None) is not None and not getattr(self, "gt_released", False)
+        dur = max(0.5, dist_m / (LIQUID_V if pour else SPEED["straight"]))
         n = max(len(qs), int(round(dur * CTRL_HZ)))
         rows = []
         for i in range(1, n + 1):
-            f = i / n * (len(qs) - 1)
+            u_ = i / n
+            f = (3 * u_ * u_ - 2 * u_ ** 3 if pour else u_) * (len(qs) - 1)
             j = min(int(f), len(qs) - 2) if len(qs) > 1 else 0
             u = f - j if len(qs) > 1 else 1.0
             a = qs[j]
@@ -419,6 +446,8 @@ class Oracle(RegraspMixin):
         link7 -z = fingers; power TCP at the object centre (r1pro_hand.tcp_for_width by the extent along the approach).
         top: palm down, fingers horizontal (yaw searched); side: approach horizontal (yaw searched around the robot's
         left, as in the sub-test: hand from the right side, fingers pointing away), thumb up."""
+        if self.p.get("kind") == "pour":
+            return self.plan_grasp_pour(obs)
         H = self.rob.H
         To = self.obj_T(obs)
         Tb = self.Tbase(obs)
@@ -769,6 +798,13 @@ class Oracle(RegraspMixin):
             goal = next(s for s in self.p["sites"] if s["key"] == "goal")
             return [("nav", goal), ("hold", None)]
         g = next(s for s in self.p["sites"] if s["key"] == "grasp")
+        if self.p.get("kind") == "tool_sweep":     # r1pro_sweep.py: grasp the tool, one stroke per bit, set it down
+            return ([("nav", g)] + ([("pan_take", None)] if self.p.get("hold") else []) + [("grasp", None)] + [x for i, s in enumerate(self.p.get("strokes") or []) if not s.get("with")
+                       for x in ([("pan_level", None)] if self.p.get("hold") else []) + [("sweep", i)]]
+                    + [("put_down", None), ("hold", None)])
+        if self.p.get("kind") == "pour":           # r1pro_pour.py: hold the bottle, pour, stand it back
+            return [("nav", g), ("grasp", None), ("pour", None), ("stand_back", None)] + (
+                [("cup_reach", None), ("cup_take", None), ("cup_place", None)] if self.p.get("cup") else []) + [("hold", None)]
         pl = next(s for s in self.p["sites"] if s["key"] == "place")
         return [("nav", g), ("grasp", None), ("nav", pl), ("place", pl), ("hold", None)]
 
@@ -1620,6 +1656,518 @@ class Oracle(RegraspMixin):
         self.log(f"place in (closed loop): worst {w1:.4f} m, up worst {w2:.4f} m")
         return out
 
+    # ------------------------------------------------------------------ tool_sweep (r1pro_sweep.py)
+    def sweep_faces(self) -> bool:
+        """the plan says which side of the tool leads (bind.tool_face). Plans without it keep the motions they were accepted
+        with: 12-16 room_tidy's can ends on the pan's lip and only the old way up carries it in"""
+        return any(s.get("face") for s in self.p.get("strokes") or [])
+
+    def _over(self, obs, T_to, label):
+        """the held tool from where the hand is to the world TCP pose T_to, level and above the bits: up, across while the
+        hand turns to T_to's orientation, down. 12-16 room_sweep run1: the joint-space move between two strokes dipped 10 cm
+        and the broom knocked the apple core, 8 cm tall, off the table. Returns (rows, joints at T_to)"""
+        from bmk_robot_galaxea_r1pro import r1pro_sweep as SW
+        if not self.sweep_faces():
+            return None, None
+        T0 = self.tool_world(obs, self.gt)
+        z = max(T0[2, 3], T_to[2, 3]) + OVER_UP_M
+        a = math.acos(max(-1.0, min(1.0, (float(np.trace(T_to[:3, :3] @ T0[:3, :3].T)) - 1.0) / 2.0)))
+        d = float(np.linalg.norm(T_to[:2, 3] - T0[:2, 3]))
+        n = max(1, int(math.ceil(max(d / 0.04, abs(a) / math.radians(8.0)))))
+        way = [T0]
+        for k in range(n + 1):
+            M = np.eye(4)
+            M[:3, :3] = SW.between(T0[:3, :3], T_to[:3, :3], k / n)
+            M[:2, 3] = T0[:2, 3] + (T_to[:2, 3] - T0[:2, 3]) * k / n
+            M[2, 3] = z
+            way.append(M)
+        way.append(T_to)
+        for torso in (False, True):
+            paths, worst = self._ik_path(obs, way, dict(self.rob.q_rest, **self.arm_q()), f"{label} over", torso)
+            if worst <= 0.02:
+                keep = self.rob.arm + (self.rob.torso if torso else [])
+                pick = lambda qs: [{k: q[k] for k in keep} for q in qs]
+                mid = [q for p_ in paths[1:-1] for q in p_]
+                rows = [self.emit_path(pick(paths[0]), z - T0[2, 3]), self.emit_path(pick(mid), max(0.6 * d, 0.15 * abs(a))),
+                        self.emit_path(pick(paths[-1]), z - T_to[2, 3])]
+                return rows, dict(self.rob.q_rest, **self.arm_q())
+        return self._over_joint(obs, T0, T_to, label)
+
+    def _over_joint(self, obs, T0, T_to, label):
+        """the same when the wrist cannot make the turn in one posture: straight up, a joint-space move to another posture,
+        straight down; the lift is the lowest at which the held tool's box stays OVER_CLEAR_M over the table all along the
+        joint move (12-16 room_sweep v2: an unchecked joint move knocked the bone off and the broom out of the hand)"""
+        Tb, sup = self.Tbase(obs), float(self.p["support_z"])
+        Tbi = np.linalg.inv(Tb)
+        rel = np.linalg.inv(T0) @ self.obj_T(obs)
+        hx, hy = [float(v) / 2 for v in self.p["size_m"][:2]]
+        box = np.array([[sx * hx, sy * hy, -float(self.p["bottom_offset_m"]), 1.0] for sx in (-1, 1) for sy in (-1, 1)]).T
+        low = lambda q: float((Tb @ self.rob.fk(self.gt, q) @ rel @ box)[2].min()) - sup
+        keep = self.rob.arm + self.rob.torso
+        pick = lambda qs: [{k: q[k] for k in keep} for q in qs]
+        q0 = dict(self.rob.q_rest, **self.arm_q())
+        for up in (0.0, 0.04, 0.10, 0.16, 0.22):
+            A, B = T0.copy(), T_to.copy()
+            A[2, 3] = B[2, 3] = max(T0[2, 3], T_to[2, 3]) + up
+            (rise,), w1 = self._ik_path(obs, [T0, A], q0, f"{label} up", True)
+            if w1 > 0.02 or not rise:
+                continue
+            q1 = dict(q0, **rise[-1])
+            qs = [self.rob.ik_safe(self.gt, Tbi @ B, support_z=sup, q_free=q1)[::2]] + [self.rob.ik(self.gt, Tbi @ B, q1)[:2]]
+            for q2, pe in qs:
+                if pe > 0.01:
+                    continue
+                q2 = dict(self.rob.q_rest, **{k: v for k, v in q2.items() if k in keep})
+                z = min(low(dict(q1, **{k: q1[k] + (q2[k] - q1[k]) * u / 24 for k in keep})) for u in range(25))
+                hit = self.rob.path_self_hit({k: q1[k] for k in keep}, {k: q2[k] for k in keep})
+                (fall,), w2 = self._ik_path(obs, [B, T_to], q2, f"{label} down", True)
+                self.log(f"{label}: posture change {up:.2f} m up, tool {z:.3f} m over the table, self hit {hit:.3f}")
+                if z < OVER_CLEAR_M or hit > 0.01 or w2 > 0.02 or not fall:
+                    continue
+                rows = [self.emit_path(pick(rise), up), self.emit_joints({k: q2[k] for k in keep}),
+                        self.emit_path(pick(fall), B[2, 3] - T_to[2, 3])]
+                return rows, dict(self.rob.q_rest, **self.arm_q())
+        return None, None
+
+    def _ik_path(self, obs, Tw_list, q0, label, with_torso=False):
+        """straight moves through world TCP poses (continuation IK, arm only unless with_torso) -> (list of joint paths,
+        worst)"""
+        Tbi = np.linalg.inv(self.Tbase(obs))
+        paths, worst, q = [], 0.0, q0
+        for A, B in zip(Tw_list[:-1], Tw_list[1:]):
+            qs, w = self.straight(obs, self.gt, Tbi @ A, Tbi @ B, q, with_torso=with_torso)
+            paths.append(qs)
+            worst = max(worst, w)
+            q = dict(q, **qs[-1]) if qs else q
+        self.log(f"{label}: worst IK error {worst:.4f} m", worst=worst)
+        return paths, worst
+
+    def _stroke(self, obs, i, s, Tt, To, Tobj, level):
+        """one stroke planned with the tool levelled by `level`: (poses, rows to its start, down, push legs, up, torso?, worst)"""
+        from bmk_robot_galaxea_r1pro import r1pro_sweep as SW
+        P = SW.stroke_poses(Tt, To, self.p["size_m"], self.p["bottom_offset_m"], Tobj[:2, 3], SW.yaw_of(Tobj[:3, :3]),
+                            s["size_m"], s["goal"], self.p["support_z"], self.p.get("tool_clear_m", SW.TOOL_CLEAR_M),
+                            face=s.get("face"), rim=self.p.get("rim"), level=level)
+        out, q_pre = self._over(obs, P["pre"], f"sweep {i}")
+        extra = 0.0
+        if out is None:
+            Tbi = np.linalg.inv(self.Tbase(obs))
+            q_pre, cost, pe = self.rob.ik_safe(self.gt, Tbi @ P["pre"], support_z=self.p["support_z"], q_free=self.arm_q())
+            if pe > 0.01:
+                return P, [], [], [], [], False, 1.0 + pe
+            q_pre = {k: v for k, v in q_pre.items() if k in self.rob.arm + self.rob.torso}
+            out = self.joint_move(q_pre)
+            if self.sweep_faces():
+                self.log(f"sweep {i}: no level path over the bits, joint-space move (it may dip)")
+                extra = 0.05
+        for torso in ((False,) if self.rob.torso_fix or not self.sweep_faces() else (False, True)):
+            (down, *legs, up), worst = self._ik_path(obs, [P["pre"], P["start"], *P["via"], P["end"], *P["back"], P["post"]],
+                                                     q_pre, f"sweep {i}" + (" with torso" if torso else ""), torso)
+            if worst <= 0.01:
+                break
+        return P, out, down, legs, up, torso, worst + extra
+
+    def do_sweep(self, obs, i):
+        """one stroke: the hand turns about the vertical so a face of the held tool is square to the push, goes down
+        behind the bit, pushes it along the table to the goal in the pan's mouth, rises (hand -> tool offset measured
+        now, after the lift: the tool may sit off its planned grasp)"""
+        from bmk_robot_galaxea_r1pro import r1pro_sweep as SW
+        s = self.p["strokes"][i]
+        Tt = self.tool_world(obs, self.gt)
+        To = self.obj_T(obs)
+        Tobj = pose_T(obs["truth"]["objects"][s["obj"]])
+        tip = math.degrees(math.acos(max(-1.0, min(1.0, float(To[2, 2])))))
+        qcmd, best = dict(self.qcmd), None
+        for level in ((1.0, 0.6, 0.3, 0.0) if s.get("face") and tip > 1.0 else (1.0,)):
+            self.qcmd = dict(qcmd)
+            r = self._stroke(obs, i, s, Tt, To, Tobj, level)
+            if best is None or r[-1] < best[0][-1] - 1e-4:
+                best = (r, dict(self.qcmd), level)
+            if r[-1] <= 0.01:
+                break
+        (P, out, down, legs, up, torso, worst), self.qcmd, level = best
+        self.log(f"sweep {i} {s['obj']}: bit {np.round(Tobj[:2, 3], 3).tolist()} -> goal {s['goal']}, hand turn "
+                 f"{P['turn_deg']} deg, stroke {P['length']:.3f} m, start {np.round(P['start'][:3, 3], 3).tolist()} "
+                 f"(tool in hand {np.round((np.linalg.inv(Tt) @ To)[:3, 3], 3).tolist()}, tilted {tip:.1f} deg, level {level:.1f}, "
+                 f"worst {worst:.4f})")
+        if worst > 1.0:
+            raise RuntimeError(f"sweep {i}: pre-stroke pose not reachable ({worst - 1.0:.3f} m)")
+        back = legs.pop() if P["back"] else []
+        stroke = [q for leg in legs for q in leg]
+        if worst > 0.02:
+            self.log(f"sweep {i}: stroke off by {worst:.3f} m, executing anyway")
+        keep = self.rob.arm + (self.rob.torso if torso else [])
+        arm = lambda qs: [{k: q[k] for k in keep} for q in qs]
+        out.append(self.emit_path(arm(down), PUSH_DOWN_M_S_DIST))
+        out.append(self.emit_path(arm(stroke), P["length"] * SWEEP_SLOW))
+        if back:
+            out.append(self.emit_path(arm(back), SW.BACK_M * SWEEP_SLOW))
+        out.append(self.emit_path(arm(up), 0.10))
+        return out
+
+    # ------------------------------------------------------------------ the left hand holds the pan (r1pro_left.py)
+    def do_pan_take(self, obs):
+        """torso to the posture of the tool's grasp, left arm up beside the table, over the pan's handle, down, close. From then
+        on left_follow keeps the left hand where it is whatever the torso does for the right arm"""
+        from bmk_robot_galaxea_r1pro import r1pro_left as LF
+        h = self.p["hold"]
+        ctl = LF.Left(self.rob.urdf)
+        Tb = self.Tbase(obs)
+        Tbi = np.linalg.inv(Tb)
+        if self.rob.torso_fix:
+            torso = dict(self.rob.torso_fix)
+        else:
+            b = self.plan_grasp(obs)
+            torso = {k: float(b["qg"][k]) for k in self.rob.torso}
+        To = pose_T(obs["truth"]["objects"][h["obj"]])
+        opts = [g for g in LF.grasp_poses(To, h["handle"], h["axis"], Tb)
+                if h.get("tilt") is None or (g["tilt"] == float(h["tilt"]) and g["side"] == float(h["side"]))]
+        for g in opts:
+            q, pe, re = ctl.ik(Tbi @ g["T"], torso)
+            if pe > LF.MAX_POS_M or re > LF.MAX_ROT_DEG:
+                continue
+            path, worst = [q], 0.0                      # from the handle back to the pre-grasp, then run forwards
+            for k in range(1, 11):
+                T = g["T"].copy()
+                T[:3, 3] += (g["Tp"][:3, 3] - g["T"][:3, 3]) * k / 10
+                qk, pe, re = ctl.ik(Tbi @ T, torso, path[-1])
+                path.append(qk)
+                worst = max(worst, pe)
+            if worst <= 0.01:
+                break
+        else:
+            raise RuntimeError("pan take: the left hand does not reach the pan's handle")
+        self.log(f"pan take: tilt {g['tilt']:.0f} side {g['side']:.0f}, handle at {np.round(g['T'][:3, 3], 3).tolist()}, "
+                 f"torso {np.round(list(torso.values()), 2).tolist()}, worst {worst:.4f} m")
+        up = dict(zip([f"left_arm_joint{k}" for k in range(1, 8)], LF.SEEDS[0]))
+        # both hands up beside the body first: from hanging, the arms would swing through the table's edge
+        # (the right one tucked in front of the chest: its usual rest pose is 0.33 m out to the side, where a wall may be)
+        up.update(dict(zip(self.rob.arm, LF.RIGHT_UP)))
+        # closed, then down by press_m: the pads' friction on the pan's wall keeps pushing it onto the table (12-16 room_sweep v8:
+        # held by its thin handle only, the mouth stood 1-2 mm off the table and the can wedged itself under it)
+        Td = g["T"].copy()
+        Td[2, 3] -= float(h.get("press_m") or 0.0)
+        qd, pe, _re = ctl.ik(Tbi @ Td, torso, path[0])
+        if pe > 0.004:
+            self.log(f"pan take: no room to press down ({pe:.4f} m), holding level")
+            Td, qd = g["T"], path[0]
+        rows = [self.emit_joints({f: LF.OPEN_Q for f in LF.FINGERS}, speed=10.0, min_s=0.5),
+                self.emit_joints(up), self.emit_joints(torso, speed=TORSO_SPEED, min_s=TORSO_MIN_S), self.emit_joints(path[-1]),
+                self.emit_path(list(reversed(path[:-1])), LF.ABOVE_M),
+                self.emit_joints({f: LF.CLOSED_Q for f in LF.FINGERS}, speed=10.0, min_s=CLOSE_S),
+                self.emit_joints(qd, min_s=0.5)]
+        self.left_after = {"ctl": ctl, "T": Td, "q": qd, "torso": torso,      # in force once these rows are out
+                           "pan0": To.copy()}
+        return rows
+
+    def do_pan_level(self, obs):
+        """the pan back where it stood, flat on the table, when it has moved in the hand or with it"""
+        L = self.left_after
+        T = pose_T(obs["truth"]["objects"][self.p["hold"]["obj"]])
+        want = L["pan0"].copy()
+        h = (T @ np.array([*self.p["hold"]["handle"], 1.0]))[:3]   # turned about the held point, which returns to its own place
+        h0 = (L["pan0"] @ np.array([*self.p["hold"]["handle"], 1.0]))[:3]
+        D = np.eye(4)
+        D[:3, :3] = want[:3, :3] @ T[:3, :3].T
+        D[:3, 3] = h0 - D[:3, :3] @ h
+        ang = math.degrees(math.acos(max(-1.0, min(1.0, (float(np.trace(want[:3, :3] @ T[:3, :3].T)) - 1) / 2))))
+        if ang < 2.0 and float(np.linalg.norm(h - h0)) < 0.004:
+            return []
+        Tw = D @ L["T"]
+        Tl = np.linalg.inv(self.Tbase(obs)) @ Tw
+        q, pe, re = L["ctl"].ik(Tl, L["torso"], L["q"])
+        self.log(f"pan level: {ang:.1f} deg off, handle moved {np.linalg.norm(h - h0):.3f} m, left IK {pe:.4f} m / {re:.1f} deg")
+        if pe > 0.01 or re > 5.0:
+            return []
+        L.update(T=Tw, q=q)
+        return [self.emit_joints(q, min_s=0.8)]
+
+    def left_follow(self, obs, a):
+        """control rows that move the torso get the left arm's joints that keep the left TCP where it took the pan"""
+        L = getattr(self, "left_after", None)
+        if L is None or self.phase in ("pan_take", "pan_level") or not a.get("joint_names") or not set(a["joint_names"]) & set(self.rob.torso):
+            return a
+        keys = [f"left_arm_joint{k}" for k in range(1, 8)]
+        Tl = np.linalg.inv(self.Tbase(obs)) @ L["T"]
+        rows, worst = [], 0.0
+        for r in a["q"]:
+            t = dict(L["torso"], **{k: float(v) for k, v in zip(a["joint_names"], r) if k in self.rob.torso})
+            if max(abs(t[k] - L["torso"][k]) for k in t) > 1e-5:
+                q, pe, _re = L["ctl"].ik(Tl, t, L["q"])
+                L.update(q=q, torso=t)
+                worst = max(worst, pe)
+            rows.append(list(r) + [L["q"][k] for k in keys])
+        if worst > 0.005:
+            self.log(f"left hand: off by {worst:.3f} m while the torso moves")
+        return {**a, "joint_names": list(a["joint_names"]) + keys, "q": rows}
+
+    def missed_bits(self, obs):
+        """strokes whose bit is not past the pan's mouth (plans with a rim only); one lying on the floor is given up"""
+        r = self.p.get("rim")
+        if not r:
+            return []
+        out = []
+        for i, s in enumerate(self.p["strokes"]):
+            p = pose_T(obs["truth"]["objects"][s["obj"]])[:3, 3]
+            d = (p[:2] - np.asarray(r["xy"], float)) @ np.asarray(r["n"], float)
+            if d < MISSED_M and p[2] > self.p["support_z"] - 0.05:
+                out.append(i)
+        return out
+
+    def do_put_down(self, obs):
+        """the tool back down where it was grasped (hand over the grasp point, grasp orientation), let go, hand up"""
+        from bmk_robot_galaxea_r1pro import r1pro_sweep as SW
+        Tt = self.tool_world(obs, self.gt)
+        To = self.obj_T(obs)
+        Tg = self.gplan["Tw"][0]
+        Td = SW.put_down_pose(Tt, To, self.p["bottom_offset_m"], Tg, self.p["support_z"])
+        Ta = Td.copy()
+        Ta[2, 3] += 0.10
+        out, q_a = self._over(obs, Ta, "put down")
+        if out is None:
+            Tbi = np.linalg.inv(self.Tbase(obs))
+            q_a, cost, pe = self.rob.ik_safe(self.gt, Tbi @ Ta, support_z=self.p["support_z"], q_free=self.arm_q())
+            if pe > 0.01:
+                self.log(f"put down: above pose not reachable ({pe:.3f} m), opening where the hand is")
+                return [self.hand(self.gt, "open", RELEASE_S)]
+            q_a = {k: v for k, v in q_a.items() if k in self.rob.arm + self.rob.torso}
+            out = self.joint_move(q_a)
+        (down,), _w = self._ik_path(obs, [Ta, Td], q_a, "put down")
+        arm = [{k: q[k] for k in self.rob.arm} for q in down]
+        out.append(self.emit_path(arm, 0.10))
+        out.append(self.hand(self.gt, "open", RELEASE_S))
+        out.append(self.emit_path(list(reversed(arm)), 0.10))
+        self.gt_released = True
+        return out
+
+    # ------------------------------------------------------------------ pour (r1pro_pour.py)
+    def plan_grasp_pour(self, obs):
+        """the s5 search again from the measured poses, s5's own choice first; the grasp in plan_grasp's format"""
+        from bmk_robot_galaxea_r1pro import r1pro_pour as PO
+        from bmk_robot_galaxea_r1pro import r1pro_reach as RR
+        if self.rob.sv is None:
+            self.rob.sv = RR.Solver(self.rob.urdf)
+        self.z_start = self.obj_T(obs)[:3, 2].copy()
+        Td = pose_T(obs["truth"]["objects"][self.p["pour"]["receiver"]])
+        r = PO.search(self.rob.sv, self.p, self.obj_T(obs), Td, self.Tbase(obs), prefer=self.p.get("pour_hint"))
+        self.log(f"pour plan: " + json.dumps({k: v for k, v in r.items() if k not in ("Tw", "q")}))
+        if not r["ok"]:
+            raise RuntimeError(f"pour: no grasp + pour reachable from here ({r['kind']})")
+        self.po = r
+        Tg, Tp, Tl = r["Tw"]
+        Tbi = np.linalg.inv(self.Tbase(obs))
+        qg = dict(self.rob.q_rest, **r["q"])
+        path_b, w_b = self.straight(obs, "power", Tbi @ Tg, Tbi @ Tp, qg)
+        path_u, w_u = self.straight(obs, "power", Tbi @ Tg, Tbi @ Tl, qg)
+        return {"cost": r["key_cost"], "yaw": r["yaw"], "type": "power", "mode": "side", "Tw": (Tg, Tp, Tl), "qg": qg,
+                "path_b": path_b, "path_u": path_u, "err": [round(w_b, 4), 0.0, round(w_u, 4)], "early": True, "order": 0}
+
+    def _knot_rows(self, qs, knot_s):
+        """joint rows through qs, knot_s apart (a tilt knot keeps the rate pour_sim_test poured at)"""
+        keys, n, rows = sorted(self.rob.arm + self.rob.torso), max(1, int(round(knot_s * CTRL_HZ))), []
+        prev = {k: self.qcmd[k] for k in keys}
+        for q in qs:
+            for i in range(1, n + 1):
+                rows.append([prev[k] + (q[k] - prev[k]) * i / n for k in keys])
+            prev = q
+        self.qcmd.update({k: qs[-1][k] for k in keys})
+        return {"joint_names": keys, "q": rows}
+
+    def do_pour(self, obs):
+        """from the measured hand, bottle and cup: over the rim, down beside it, tilt about the lip, hold, back out"""
+        from bmk_robot_galaxea_r1pro import r1pro_pour as PO
+        P, o = self.p["pour"], self.po
+        Tb, Tt, To = self.Tbase(obs), self.tool_world(obs, self.gt), self.obj_T(obs)
+        Td = pose_T(obs["truth"]["objects"][P["receiver"]])
+        dy = math.atan2(Tb[1, 0], Tb[0, 0]) + math.radians(o["yaw"] + 90.0 + o["dir"])
+        K = PO.pour_knots(self.p, Tt, To, Td, (math.cos(dy), math.sin(dy)))
+        tip = math.degrees(math.acos(max(-1.0, min(1.0, float(To[2, 2])))))
+        slip = np.linalg.inv(Tt) @ To
+        self.log(f"pour: bottle {tip:.1f} deg off upright in the jaw, offset {np.round(slip[:3, 3], 3).tolist()}, cup at "
+                 f"{np.round(Td[:3, 3], 3).tolist()}, direction {math.degrees(dy):.0f} deg")
+        way = PO.route(Tt, K)
+        for torso in ((True,) if o.get("with_torso") else (False, True)):
+            w = PO.Walker(self.rob.sv, Tb)
+            q0 = dict(self.rob.q_rest, **{k: v for k, v in self.qnow(obs).items() if k in self.rob.arm + self.rob.torso})
+            segs, q = [], q0
+            for k, (A, B) in enumerate(zip(way[:-1], way[1:])):
+                s = w.go(PO.segment(A, B), q, ("up", "over", "down")[k], torso)
+                if s is None:
+                    break
+                segs.append((s, float(np.linalg.norm(B[:3, 3] - A[:3, 3]))))
+                q = s[-1]
+            else:
+                tilt, prev = [], K["pre"]
+                for k, T in enumerate(K["tilt"]):
+                    s = w.go(PO.segment(prev, T), q, f"tilt{k}", torso)
+                    if s is None:
+                        break
+                    tilt.append(s[-1])
+                    q, prev = s[-1], T
+                else:
+                    break
+            self.log(f"pour: walk failed (torso {torso}): {w.fail}")
+        else:
+            raise RuntimeError(f"pour: the measured pour cannot be followed: {w.fail}")
+        keep = self.rob.arm + self.rob.torso
+        pick = lambda qs: [{k: q_[k] for k in keep} for q_ in qs]
+        out = [self.emit_path(pick(s), max(d, 0.02)) for s, d in segs]
+        out.append(self._knot_rows(pick(tilt), PO.KNOT_S))
+        out.append(self._knot_rows([pick(tilt)[-1]], PO.KNOT_S * float(P["hold_pts"])))
+        down = pick(segs[-1][0])
+        out.append(self._knot_rows(list(reversed(pick(tilt)))[1:] + [down[-1]], PO.KNOT_S))
+        out.append(self.emit_path(list(reversed(down)) + [pick(segs[1][0])[-1]], max(segs[-1][1], 0.02)))
+        self.log(f"pour: {len(tilt)} tilt knots to {P['tilt_deg']} deg, worst {w.worst * 1000:.1f} mm, step {w.jump:.2f} rad, "
+                 f"torso {torso}")
+        return out
+
+    def do_stand_back(self, obs):
+        """the bottle back where it was taken (hand -> bottle measured now), upright, let go, hand straight back"""
+        from bmk_robot_galaxea_r1pro import r1pro_pour as PO
+        Tb, Tt, To = self.Tbase(obs), self.tool_world(obs, self.gt), self.obj_T(obs)
+        Tg = self.gplan["Tw"][0]
+        up = To[:3, 2]
+        ax = np.cross(up, [0.0, 0.0, 1.0])
+        Ru = PO.rot(ax, math.degrees(math.asin(min(1.0, float(np.linalg.norm(ax)))))) if np.linalg.norm(ax) > 1e-4 else np.eye(3)
+        base_pt = (To @ np.array([0.0, 0.0, -float(self.p["bottom_offset_m"]), 1.0]))[:3]
+        bottom0 = self.home_T[2, 3] - float(self.p["bottom_offset_m"])
+        Td = PO.T_of(Ru @ Tt[:3, :3], np.array([self.home_T[0, 3], self.home_T[1, 3], bottom0 + PO.PUT_ABOVE_M])
+                     + Ru @ (Tt[:3, 3] - base_pt))
+        Ta = Td.copy()
+        Ta[2, 3] = max(Tt[2, 3], Td[2, 3] + 0.05)
+        Tr = Td.copy()
+        Tr[:3, 3] -= Td[:3, 2] * PO.RETREAT_M
+        Tu = Tr.copy()
+        Tu[2, 3] += 0.15
+        q0 = dict(self.rob.q_rest, **{k: v for k, v in self.qnow(obs).items() if k in self.rob.arm + self.rob.torso})
+        keep = self.rob.arm + self.rob.torso
+        for torso in (False, True):
+            w = PO.Walker(self.rob.sv, Tb)
+            q, segs = q0, []
+            for A, B, lab in ((Tt, Ta, "across"), (Ta, Td, "down"), (Td, Tr, "retreat"), (Tr, Tu, "rise")):
+                s = w.go(PO.segment(A, B), q, lab, torso)
+                if s is None:
+                    break
+                segs.append([{k: q_[k] for k in keep} for q_ in s])
+                q = s[-1]
+            if len(segs) >= 3:
+                break
+            self.log(f"stand back: walk failed (torso {torso}): {w.fail}")
+        if len(segs) < 2:
+            raise RuntimeError(f"stand back: not reachable: {w.fail}")
+        out = [self.emit_path(segs[0], float(np.linalg.norm(Ta[:3, 3] - Tt[:3, 3])) * 1.5),
+               self.emit_path(segs[1], float(Ta[2, 3] - Td[2, 3]) * 2.0)]
+        out.append(self.emit_joints({k: self.qcmd[k] for k in keep}, min_s=0.4))
+        out.append(self.hand(self.gt, "open", RELEASE_S))
+        for s, d in zip(segs[2:], (PO.RETREAT_M * 1.5, 0.15)):
+            out.append(self.emit_path(s, d))
+        self.gt_released = True
+        return out
+
+    # ------------------------------------------------------------------ the filled cup onto the tray (r1pro_pour.py)
+    def _objT(self, obs, name):
+        return pose_T(obs["truth"]["objects"][name])
+
+    def do_cup_reach(self, obs):
+        """hand open, up over everything on the table, to the high pose above the handle"""
+        from bmk_robot_galaxea_r1pro import r1pro_pour as PO
+        C = self.p["cup"]
+        Tb, Tcup, Ttray, Tsrc = self.Tbase(obs), self._objT(obs, C["obj"]), self._objT(obs, C["tray"]), self.obj_T(obs)
+        sup = float(Tsrc[2, 3]) - float(self.p["bottom_offset_m"])
+        src = (Tsrc[:2, 3], 0.5 * max(self.p["size_m"][:2]), sup + float(self.p["size_m"][2]))
+        cup = (Tcup[:2, 3], float(self.p["pour"]["dst_r"]), sup + float(C["size_m"][2]))
+        keep, skip, r = self.rob.arm + self.rob.torso, [], None
+        for _ in range(8):
+            r = PO.search_cup(self.rob.sv, self.p, Tcup, Ttray, Tsrc, Tb, prefer=self.p.get("cup_hint") if not skip else None, skip=skip)
+            self.log("cup plan: " + json.dumps({k: v for k, v in r.items() if k not in ("Tw", "q")}))
+            if not r["ok"]:
+                break
+            # the way there in joint space: the hand must not sweep the bottle or the cup. Straight, else over a via
+            # near the chassis front, high above the table, the hand already turned down
+            qa = {k: self.qcmd[k] for k in keep}
+            q_to = {k: r["q"][k] for k in keep}
+            full = lambda q: dict(self.rob.q_rest, **q)
+
+            def way(a, b):
+                g = min(PO.hand_gap(self.rob.sv, full({k: a[k] + (b[k] - a[k]) * u for k in keep}), Tb, sup, *ob)
+                        for ob in (src, cup) for u in np.linspace(0, 1, 25))
+                return g if self.rob.path_self_hit(a, b) < 0.01 else -1.0
+            best = (way(qa, q_to), [q_to])
+            Thb = np.linalg.inv(Tb) @ r["Tw"][0]
+            for x, y, dz in ((0.30, -0.20, 0.05), (0.30, -0.10, 0.10), (0.35, -0.30, 0.05), (0.30, 0.0, 0.10), (0.40, -0.35, 0.15)):
+                if best[0] > 2 * PO.HAND_CLEAR_M:
+                    break
+                Tv = Thb.copy()
+                Tv[:3, 3] = [x, y, Thb[2, 3] + dz]
+                qv, pe, _re = self.rob.ik_local(self.gt, Tv, full(q_to), with_torso=True)
+                if pe > 0.01:
+                    continue
+                qv = {k: qv[k] for k in keep}
+                g = min(way(qa, qv), way(qv, q_to))
+                if g > best[0]:
+                    best = (g, [qv, q_to])
+            self.log(f"cup reach: {len(best[1])} joint move(s), gap to bottle / cup / table {best[0]:.3f} m")
+            if best[0] > PO.HAND_CLEAR_M:
+                self.cp = r
+                return [self.hand(self.gt, "open", 0.3)] + [self.emit_joints(q_) for q_ in best[1]]
+            skip.append((bool(r["flip"]), r["turn"]))
+        raise RuntimeError(f"cup: no reachable grasp of the handle and way to the tray ({r and r.get('kind')})")
+
+    def do_cup_take(self, obs):
+        """straight down over the handle, close, straight up"""
+        from bmk_robot_galaxea_r1pro import r1pro_pour as PO
+        C = self.p["cup"]
+        Tb, Tt = self.Tbase(obs), self.tool_world(obs, self.gt)
+        Tg = PO.cup_grasp_pose(self.p, self._objT(obs, C["obj"]), self.cp["flip"])
+        Tl = Tg.copy()
+        Tl[2, 3] += PO.CUP_LIFT_M
+        q0 = dict(self.rob.q_rest, **{k: v for k, v in self.qnow(obs).items() if k in self.rob.arm + self.rob.torso})
+        Thi = Tg.copy()
+        Thi[2, 3] = Tt[2, 3]
+        segs, w = self._walk_legs(Tb, [(Tt, Thi, "align"), (Thi, Tg, "down"), (Tg, Tl, "lift")], q0)
+        self.gt_released = False                       # liquid in the hand again: slow, smooth moves
+        out = [self.emit_path(segs[0], max(0.02, float(np.linalg.norm(Thi[:3, 3] - Tt[:3, 3])))),
+               self.emit_path(segs[1], float(Tt[2, 3] - Tg[2, 3])),
+               self.hand(self.gt, "closed", CLOSE_S), self.emit_path(segs[2], PO.CUP_LIFT_M)]
+        self.log(f"cup take: worst {w.worst * 1000:.1f} mm")
+        return out
+
+    def do_cup_place(self, obs):
+        """level over the tray, down onto it, let go, straight up (cup pose in the hand as measured after the lift)"""
+        from bmk_robot_galaxea_r1pro import r1pro_pour as PO
+        C = self.p["cup"]
+        Tb, Tt, Tcup = self.Tbase(obs), self.tool_world(obs, self.gt), self._objT(obs, C["obj"])
+        tip = math.degrees(math.acos(max(-1.0, min(1.0, float(Tcup[2, 2])))))
+        self.log(f"cup place: cup {tip:.1f} deg off level in the jaw, {np.round((np.linalg.inv(Tcup) @ Tt)[:3, 3], 3).tolist()} (hand in the cup frame)")
+        K = PO.cup_knots(self.p, Tt, Tcup, self._objT(obs, C["tray"]), self.cp["turn"])
+        q0 = dict(self.rob.q_rest, **{k: v for k, v in self.qnow(obs).items() if k in self.rob.arm + self.rob.torso})
+        segs, w = self._walk_legs(Tb, [(Tt, K["over"], "carry"), (K["over"], K["down"], "place"), (K["down"], K["rise"], "rise")], q0)
+        turn_m = abs(self.cp["turn"]) / 90.0 * 0.15       # a quarter turn takes as long as 15 cm
+        out = [self.emit_path(segs[0], max(float(np.linalg.norm(K["over"][:3, 3] - Tt[:3, 3])), turn_m, 0.05)),
+               self.emit_path(segs[1], float(K["over"][2, 3] - K["down"][2, 3]) * 1.5),
+               self.emit_joints({k: self.qcmd[k] for k in self.rob.arm + self.rob.torso}, min_s=0.4), self.hand(self.gt, "open", RELEASE_S)]
+        self.gt_released = True
+        out.append(self.emit_path(segs[2], PO.CUP_HIGH_M))
+        self.log(f"cup place: worst {w.worst * 1000:.1f} mm, turn {self.cp['turn']} deg")
+        return out
+
+    def _walk_legs(self, Tb, legs, q0):
+        """joint rows per straight leg, arm only, then with the torso; raises when neither can follow"""
+        from bmk_robot_galaxea_r1pro import r1pro_pour as PO
+        keep = self.rob.arm + self.rob.torso
+        for torso in ((True,) if (getattr(self, "cp", None) or {}).get("with_torso") else (False, True)):
+            w, q, out = PO.Walker(self.rob.sv, Tb), q0, []
+            for A, B, lab in legs:
+                s = w.go(PO.segment(A, B), q, lab, torso)
+                if s is None:
+                    break
+                out.append([{k: q_[k] for k in keep} for q_ in s])
+                q = s[-1]
+            else:
+                return out, w
+            self.log(f"cup: walk failed (torso {torso}): {w.fail}")
+        raise RuntimeError(f"cup: cannot be followed: {w.fail}")
+
     def trace(self, obs):
         try:
             gt = getattr(self, "gt", None) or "power"
@@ -1645,6 +2193,7 @@ class Oracle(RegraspMixin):
             from bmk_robot_galaxea_r1pro import r1pro as _R1
             _R1.set_ee(self.p.get("end_effector") or "wuji_hand")      # plans written before 12-08 evening: Wuji
             self.rob = Robot()
+            self.rob.fix_torso(self.p.get("torso_fix"))
             self.qcmd = {k: v for k, v in self.qnow(obs).items()
                          if k.startswith(("torso_", "right_arm_", "left_arm_", "r_", "right_gripper_finger"))}
             self.home = dict(self.qcmd)
@@ -1654,7 +2203,7 @@ class Oracle(RegraspMixin):
             self.rg_note_start(obs)
         while True:
             if self.queue:
-                return self.queue.pop(0)
+                return self.left_follow(obs, self.queue.pop(0))
             if self.k >= len(self.plan_steps):
                 return {}
             kind, arg = self.plan_steps[self.k]
@@ -1689,8 +2238,41 @@ class Oracle(RegraspMixin):
             self.k += 1
             if kind == "grasp":
                 self.queue += self.do_grasp(obs)
-                self.plan_steps.insert(self.k, ("carry", None))
+                self.home_T = self.obj_T(obs)              # where the object stood (pour: stand it back there)
+                if self.p.get("kind") not in ("tool_sweep", "pour"):     # these: the lift of grasp_in is enough
+                    self.plan_steps.insert(self.k, ("carry", None))
                 self.plan_steps.insert(self.k, ("grasp_in", None))
+            elif kind == "pan_take":
+                self.queue += self.do_pan_take(obs)
+                self.plan_steps[self.k:self.k] = [("pan_level", None)] * 2
+            elif kind == "pan_level":
+                self.queue += self.do_pan_level(obs)
+            elif kind == "sweep":
+                off = float(np.linalg.norm((np.linalg.inv(self.tool_world(obs, self.gt)) @ self.obj_T(obs))[:2, 3]))
+                if off > LOST_TOOL_M and getattr(self, "_retook", 0) < 2:     # the tool fell out: take it up again
+                    self._retook = getattr(self, "_retook", 0) + 1
+                    self.log(f"sweep {arg}: the tool is {off:.3f} m from the hand, grasp it again")
+                    self.k -= 1
+                    self.plan_steps.insert(self.k, ("grasp", None))
+                    self.queue.append(self.hand(self.gt, "open", RELEASE_S))
+                    continue
+                self.queue += self.do_sweep(obs, arg)
+            elif kind == "put_down":
+                left = self.missed_bits(obs)
+                if left and getattr(self, "_again", 0) < SWEEP_AGAIN:     # what a person does: sweep again what is left
+                    self._again = getattr(self, "_again", 0) + 1
+                    self.log(f"left on the table: {[self.p['strokes'][i]['obj'] for i in left]}, sweep again ({self._again})")
+                    self.k -= 1
+                    self.plan_steps[self.k:self.k] = [x for i in left for x in ([("pan_level", None)] if self.p.get("hold") else [])
+                                                      + [("sweep", i)]]
+                    continue
+                self.queue += self.do_put_down(obs)
+            elif kind == "pour":
+                self.queue += self.do_pour(obs)
+            elif kind == "stand_back":
+                self.queue += self.do_stand_back(obs)
+            elif kind in ("cup_reach", "cup_take", "cup_place"):
+                self.queue += getattr(self, "do_" + kind)(obs)
             elif kind == "grasp_in":
                 self.queue += self.do_grasp_in(obs)
             elif kind == "place_in":

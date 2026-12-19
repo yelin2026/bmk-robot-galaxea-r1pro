@@ -73,7 +73,8 @@ def _frame(ap, cl):
 class Solver:
     """batched arm + torso IK on the R1 Pro chain"""
 
-    def __init__(self, urdf_path: str):
+    def __init__(self, urdf_path: str, torso: Optional[Dict[str, float]] = None):
+        """torso: keep these joints where they are, only the arm moves (plan["torso_fix"]: the left hand holds something)"""
         from bmkgen import kin
         self.ch = chain(urdf_path)
         self.P = kin.IKParams(iters=120)
@@ -83,6 +84,11 @@ class Solver:
         known = [self.ch.vec({**R1.Q_REST, **dict(zip(R1.TORSO, t))}) for t in R1.TORSO_POSES.values()]
         rnd = self.ch._seeds(q0, self.active, self.lo, self.hi, R1.TORSO_SEARCH, N_SEEDS, 0)
         self.seeds = np.clip(np.vstack([known, rnd]), self.lo, self.hi)
+        for j, v in (torso or {}).items():
+            i = self.ch.index[j]
+            self.active[i] = False
+            self.lo[i] = self.hi[i] = self.q_rest[i] = float(v)
+            self.seeds[:, i] = float(v)
         self.sph = [(l, np.array([*o, 1.0]), r) for l, o, r in BODY_SPHERES]
         self.hand_sph = [(l, np.array([*o, 1.0]), r) for l, o, r in (GRIPPER_SPHERES if R1.EE == "gripper" else HAND_SPHERES)]
 
