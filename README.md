@@ -1,13 +1,15 @@
 # bmk-robot-galaxea-r1pro
 
-Robot plugin `galaxea_r1pro` for **create_bmk** (generative BMK pipeline, `bmkgen`): the **Galaxea R1 Pro**
+Robot plugin `galaxea_r1pro` for **create_bmk** (= the BMK generator `generative-sim-bmk`, Python package `bmkgen`): the **Galaxea R1 Pro**
 (holonomic base, 4-joint torso, 7-dof arms) with, on the right arm, **its own parallel gripper (default)** or a
 **Wuji Hand 2.2** (`robot.hand: wuji`). create_bmk generates tasks,
 layouts and task USDs for this robot; the episodes run in plain Isaac Sim through the evaluate_sim_bmk R1 Pro runner,
 with this repo's reference-solution server as the policy.
 
-This repo holds code and small data only. **No robot USD / URDF / mesh is included**: download the original models
-(below) and build the combined robot USD with the script here.
+This repo holds code and small data only. **No robot USD / URDF / mesh is included.** For HotelBench-R1Pro you need
+none: the built robot model ships in the benchmark's `assets/robot/galaxea_r1pro/` (the model the reference solutions
+were accepted with), so use it as delivered. Downloading and building (section 2) is only for a new setup without it;
+the scripts refuse to replace an existing model unless forced.
 
 ```
 bmk_robot_galaxea_r1pro/     the plugin package (create_bmk imports it as bmk_robot_galaxea_r1pro)
@@ -65,7 +67,7 @@ CODE=... bash robots/galaxea_r1pro/tools/replay_reference.sh <manifest.json> <ta
 Each run writes `<out_dir>/result.json` (`success`, `sim_s`, `end_reason`), `sim.log`, `oracle.log` and the video.
 The reference solution uses IK + interpolation by default (`ORACLE_CUROBO=0`); the evaluation image has no cuRobo.
 
-## 2. Robot assets: download and build
+## 2. Robot assets: download and build (new setups only; not for HotelBench)
 
 | model | source | license | goes to |
 |---|---|---|---|
@@ -91,7 +93,7 @@ fixed joint with the base on virtual x / y / yaw joints, OmniGibson torso / arm 
 no gravity on robot links, TCP Xforms `right_tcp` (power) and `right_tcp_pinch`. Details in the script header.
 
 Episodes also need the evaluate_sim_bmk R1 Pro runner: `tools/r1pro/run_episode.py` + `bmk/adapters/isaac_r1pro.py`
-(evaluate_sim_bmk branch `r1pro-runner`).
+(both included in the delivered evaluate_sim_bmk).
 
 ## 3. Use it in your BMK scene
 
