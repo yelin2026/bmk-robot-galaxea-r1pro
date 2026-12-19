@@ -30,7 +30,7 @@ ASSETS_CTR = "/geniesim_assets"
 PLAN_TEMPLATES = ("pick_place", "place_on", "place_slot", "shelf_to_cart", "cart_to_surface")
 CHAIN_TEMPLATES = ("tidy_chain", "serve_hot_drink")      # several pick-and-place legs with given grasp points: oracle_chain.py
 NAV_TEMPLATES = ("nav_point", "nav_goto", "nav_avoid")
-POUR_TEMPLATES = ("pour",)              # r1pro_pour.py: right hand, source held around its body, liquid (PBD, GPU dynamics)
+POUR_TEMPLATES = ("pour",)              # r1pro_pour.py: right hand, source held around its body, liquid (PBD; the runner simulates it alone on GPU, robot and objects on CPU)
 SWEEP_TEMPLATES = ("tool_sweep",)       # r1pro_sweep.py: right hand, held broom, bits pushed into a pinned dustpan
 CUP_GRASP_OUT_M, CUP_GRASP_Z_M = 0.002, 0.010   # coffee cup handle (coffee_cup/ckkwmj, cup frame): the pads (x +-12.5 mm)
 #                             2 mm further out than the handle's middle: 4 mm of air to the cup's wall; pads z -0.004..0.035

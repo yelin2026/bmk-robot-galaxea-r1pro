@@ -69,5 +69,8 @@ Checks: `tools/curobo_offline.py` (no sim), the `drive_hits` / `line_q` lines of
 `r1pro_pour.py`: the gripper holds a round filled container around its body, pours it, stands it back. Plan `kind: pour`
 with `pour` (bmkgen.primitives.pour_step, body grasp, + `src_c`, `lip_r`, `mouth_local`, `receiver`) and `pour_hint`
 {yaw, flip, dir}: the option s5 walked, tried first by the oracle. s5 and the oracle run the same search.
-The runner switches to GPU dynamics, 240 Hz and at most 20 position iterations
-when the task USD has a PhysxParticleSystem; particles are at `/World/Fluid/liquid/entity/Particles`.
+Physics (evaluate_sim_bmk runner, 12-19): the robot and every object run on CPU PhysX with CCD on, the liquid alone on
+GPU PhysX in a physics scene of its own, 240 Hz, when the task USD has a PhysxParticleSystem (particles at
+`/World/Fluid/liquid/entity/Particles`); the runner refuses to start with other physics. Measured 12-19: on CPU, CCD on
+or off gives frame-identical results (penetration about 0.2 mm); with the robot and objects on GPU PhysX the fingers sink
+1–4 cm into the microwave door, so do not move them to the GPU.

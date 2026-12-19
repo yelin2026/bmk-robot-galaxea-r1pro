@@ -202,7 +202,7 @@ def readme(info: dict, entries: list) -> str:
 - 空策略：{nulls}。判定卡 validate {info['card_validate']}，compile {info['card_compile']}；t_max {info['t_max_s']} s（参考解最长 {info['oracle_max_s']} s）。
 - 生成代码：{info['generator']['commit']}；回放程序：evaluate_sim_bmk 分支 `r1pro-runner`（`repo/` 里有拷贝）。
 {f"- **双手任务**：运行时必须用 `--hand-cfg {info['hand_cfg']}`。用单手配置的话判定器看不到左夹爪，所有策略都会判失败。" if both else ""}
-{"- 有液体：运行器自动切到 GPU 动力学、240 Hz、求解器迭代上限 20；步长或迭代数不对，液体会穿过容器底漏掉。`repo/` 里的判定文件要一起覆盖。" if liquid else ""}
+{"- 有液体：运行器让机器人和所有物体在 CPU 物理上跑（开 CCD），只有液体在 GPU 上单独一个物理场景，240 Hz；这些由运行器自动设置，物理设置不对时拒绝开跑。`repo/` 里的判定文件要一起覆盖。" if liquid else ""}
 
 | layout | 任务名 | 参考解用时 (s) | 参考解成功 / 次数 |
 |---|---|---|---|

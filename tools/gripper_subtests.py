@@ -19,7 +19,7 @@ ap.add_argument("--noise", type=float, nargs=2, default=[0.01, 10.0]); ap.add_ar
 ap.add_argument("--obj-xy", type=float, nargs=2, default=[0.70, -0.20]); ap.add_argument("--lift", type=float, default=0.15)
 ap.add_argument("--hold", type=float, default=5.0); ap.add_argument("--v", type=float, default=0.2); ap.add_argument("--w", type=float, default=25.0)
 ap.add_argument("--images", type=int, default=1); ap.add_argument("--probe-only", action="store_true")
-ap.add_argument("--canonical", action="store_true", help="physics settings of the episode runner (evaluate_sim_bmk bmk/sim_settings.py: CPU, TGS, CCD)")
+ap.add_argument("--canonical", action="store_true", help="physics settings of the episode runner (evaluate_sim_bmk bmk/sim_settings.py: CPU, TGS, CCD); use it for results comparable with episodes (robot and objects on GPU PhysX sink 1-4 cm into contacts)")
 ap.add_argument("--eval-code", default=""); ap.add_argument("--mu", type=float, help="override the object's friction")
 ap.add_argument("--iters", type=int, nargs=2, help="override the object's solver position / velocity iterations")
 a = ap.parse_args(); os.makedirs(a.out, exist_ok=True)
