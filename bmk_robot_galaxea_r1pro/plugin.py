@@ -41,7 +41,9 @@ class GalaxeaR1Pro(RobotPlugin):
     kinds = ("r1pro",)
     # the evaluate_sim_bmk R1 Pro runner (tools/r1pro/run_episode.py) runs the episodes; create_bmk builds s6 only,
     # tools/r1_accept.py is the s7-s9 equivalent
-    sim_backends = {"r1pro_isaac": ("s6_build",)}
+    # s10 (variants: s5's checks, then s6 task files for the eval split) and s11 (manifest, placement cards, report; reads
+    # r1_accept's report for s7-s9) need no genie_sim
+    sim_backends = {"r1pro_isaac": ("s6_build", "s10_variants", "s11_freeze")}
     stance_geom = {"r1pro": GEOM_R1PRO}
     oracle_server = "bmk_robot_galaxea_r1pro/oracle_server.py"
     episode_script = "tools/r1pro_episode.sh"
@@ -149,6 +151,23 @@ class GalaxeaR1Pro(RobotPlugin):
                                                "unsupported": False, "error": ""}}
             pl = next(x for x in L.placements if x.prim == p["obj_prim"])
             To = r1pro_reach.planar_T(pl.xyz[0], pl.xyz[1], math.radians(pl.yaw_deg), pl.xyz[2])
+            if p.get("kind") == "tool_sweep":          # r1pro_sweep: tool grasp + every stroke
+                from . import r1pro_sweep
+                from bmkgen import genie_task as GT
+                objs = {GT.obj_name(x.prim): (x.xyz[0], x.xyz[1], math.radians(x.yaw_deg)) for x in L.placements}
+                r = r1pro_sweep.check(w.card.urdf, p, To, objs)
+                return {"ok": bool(r["ok"]), "detail": {**r, "plannable": bool(r["ok"]), "unsupported": False, "error": ""}}
+            if p.get("kind") == "pour":                # r1pro_pour: grasp + the whole pour walked row by row
+                from . import r1pro_pour
+                q = next(x for x in L.placements if x.prim == p["dst_prim"])
+                Td = r1pro_reach.planar_T(q.xyz[0], q.xyz[1], math.radians(q.yaw_deg), q.xyz[2])
+                r = r1pro_pour.check(w.card.urdf, p, To, Td, jitter_m=float(w.cfg.get("r1pro_jitter_m", r1pro_reach.JITTER_M)))
+                if r["ok"] and p.get("cup"):
+                    t = next(x for x in L.placements if x.prim == p["tray_prim"])
+                    Tt = r1pro_reach.planar_T(t.xyz[0], t.xyz[1], math.radians(t.yaw_deg), t.xyz[2])
+                    c = r1pro_pour.check_cup(w.card.urdf, p, To, Td, Tt, jitter_m=float(w.cfg.get("r1pro_jitter_m", r1pro_reach.JITTER_M)))
+                    r = dict(r, cup=c, ok=bool(c["ok"]), **({} if c["ok"] else {"kind": c["kind"]}))
+                return {"ok": bool(r["ok"]), "detail": {**r, "plannable": bool(r["ok"]), "unsupported": False, "error": ""}}
             r = r1pro_reach.check(w.card.urdf, p, To, jitter_m=float(w.cfg.get("r1pro_jitter_m", r1pro_reach.JITTER_M)))
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "detail": {"model": "r1pro_arm_torso_ik", "plannable": False, "kind": "crash",
@@ -237,6 +256,12 @@ class GalaxeaR1Pro(RobotPlugin):
         ctx.log(f"[s6] {len(man)} R1 Pro task USDs for {sum(1 for t in tasks if keep[t.task_id])} specs; {len(errors)} "
                 f"layouts failed; {len(bad)} without a reference-solution plan")
         return {"ok": bool(man), "r1pro_tasks": len(man), "failed": errors, "no_plan": bad, "tasks": [m["task"] for m in man]}
+
+    def build_variant(self, ctx, task, layout, scene, assets, card) -> dict:
+        """s10: task USD + plan of one eval variant, the manifest entry goes to manifest_variants.json"""
+        from . import r1pro_task
+        self._ee(ctx.p.robot)
+        return r1pro_task.build_layout(ctx, task, layout, scene, assets, card)
 
     # ------------------------------------------------------------------ export
     def export(self, project_path: str, task_id: str, **kw) -> dict:

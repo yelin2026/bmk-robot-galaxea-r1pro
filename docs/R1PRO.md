@@ -48,3 +48,10 @@ action: optional rows of
 - `hand`: rows of closure 0 (open) .. 1 (closed) with optional `grasp_type` (`pinch` | `power`, default from r1pro_hand),
 - `done`: true.
 Hook gripper state: joint `r_index_finger_mcp_flex`, BMK_GRIP_OPEN lower, BMK_GRIP_DELTA from r1pro_hand.
+
+## Liquid (`pour`, 12-16)
+`r1pro_pour.py`: the gripper holds a round filled container around its body, pours it, stands it back. Plan `kind: pour`
+with `pour` (bmkgen.primitives.pour_step, body grasp, + `src_c`, `lip_r`, `mouth_local`, `receiver`) and `pour_hint`
+{yaw, flip, dir}: the option s5 walked, tried first by the oracle. s5 and the oracle run the same search.
+The runner switches to GPU dynamics, 240 Hz and at most 20 position iterations
+when the task USD has a PhysxParticleSystem; particles are at `/World/Fluid/liquid/entity/Particles`.

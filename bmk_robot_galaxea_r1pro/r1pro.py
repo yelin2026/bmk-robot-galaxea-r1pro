@@ -132,6 +132,7 @@ FOOTPRINT_M = [FOOTPRINT_FB[0], FOOTPRINT_FB[1], 2 * FOOTPRINT_FB[2]]   # card s
 FOOTPRINT_RADIUS_M = 0.40                          # contract robot_radius_m: rear extent of the chassis
 CONTROL_HZ = 30.0
 PHYSICS_HZ = 120.0
+FLUID_PHYSICS_HZ = 240.0          # tasks with liquid (evaluate_sim_bmk tools/r1pro/run_episode.py raises its rate itself)
 
 
 def hand_limits() -> Dict[str, float]:
@@ -186,6 +187,9 @@ def control() -> dict:
             "hand": {"end_effector": EE, "grip_joint": grip_joint(), "open": ee_cfg()["hand_open"],
                      "closed": ee_cfg()["hand_closed"], "max_width_m": hand_limits(),
                      "runner_cfg": "configs/r1pro_gripper.json" if EE == "gripper" else "configs/r1pro_hand.json"}}
+
+
+BOTH_GRIPPERS_CFG = "configs/r1pro_gripper_both.json"      # runner config when the plan also uses the left gripper (plan["hold"])
 
 
 def profile(urdf) -> dict:

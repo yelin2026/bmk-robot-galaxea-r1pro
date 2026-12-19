@@ -23,7 +23,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
+import subprocess
 import tarfile
 import time
 from pathlib import Path
@@ -31,6 +33,36 @@ from pathlib import Path
 from bmkgen.export_eval import _Closure, _code_version, _roots, _sha
 
 FORMAT = "bmkgen-eval-r1pro/1"
+
+
+class _ClosureWithAssets(_Closure):
+    """also the project's own copies of assets and scenes (<assets>/bmkgen_out/_assets, _scenes): no evaluating machine
+    has them. The whole folder of a referenced file goes along (textures, MDL, binary USD), backups and templates not"""
+
+    def add(self, p, referrer: str = ""):
+        q = Path(os.path.normpath(str(p)))
+        own = [self.assets / "bmkgen_out" / d for d in ("_assets", "_scenes")]
+        if any(q.is_relative_to(r) for r in own) and q.is_file():
+            new = q not in self.inside
+            for f in sorted(q.parent.rglob("*")):
+                if f.is_file() and not any(x.startswith("_bak") for x in f.relative_to(q.parent).parts) and "_fluid_tpl" not in f.name:
+                    self.inside[f] = None
+            self.inside[q] = None
+            if new and q.suffix == ".usda":
+                self.scan(q)
+            return
+        return super().add(p, referrer)
+
+
+def _with_folders(outside) -> set:
+    """base assets by the folder they need: a scan's folder (bmk/ and its splats), the robot's model folder"""
+    out = set()
+    for r in outside:
+        m = re.match(r"(simready/scenes/.+?)/bmk\w*/", r)      # the scan's whole folder: the splats sit beside bmk/
+        out.add(m.group(1) + "/" if m else r)
+        if r.startswith("robot/galaxea_r1pro/"):
+            out.add("robot/galaxea_r1pro/r1pro/")
+    return out
 
 
 def build(project_path: str, task_id: str, max_layouts: int = 5, dest: str = "", log=print) -> dict:
@@ -53,7 +85,7 @@ def build(project_path: str, task_id: str, max_layouts: int = 5, dest: str = "",
     (pdir / "cards").mkdir(parents=True)
     (root / "ref" / "plans").mkdir(parents=True)
     shutil.copy2(out / "contract.yaml", pdir / "contract.yaml")
-    clo = _Closure(assets, out)
+    clo = _ClosureWithAssets(assets, out)
     entries = []
     for e in man:
         if e["layout"] not in layouts:
@@ -89,7 +121,11 @@ def build(project_path: str, task_id: str, max_layouts: int = 5, dest: str = "",
     from . import r1pro as R1
     RUN_SRC = Path(os.environ.get("R1_EVAL_CODE") or sitecfg.get("paths.bmk_repo"))
     hand_cfg = R1.control()["hand"]["runner_cfg"]
-    for f in ("tools/r1pro/run_episode.py", "bmk/adapters/isaac_r1pro.py", hand_cfg):
+    # the config the layouts were accepted with (two-hand tasks: configs/r1pro_gripper_both.json; under the one-hand config the
+    # judge never sees the left gripper and every policy fails), the robot's default one alongside
+    more = [hand_cfg] if entries[0]["hand_cfg"] != hand_cfg else []
+    hand_cfg = entries[0]["hand_cfg"]
+    for f in ("tools/r1pro/run_episode.py", "bmk/adapters/isaac_r1pro.py", hand_cfg, *more):
         d = root / "repo" / f
         d.parent.mkdir(parents=True, exist_ok=True)
         if (RUN_SRC / f).exists():
@@ -98,6 +134,18 @@ def build(project_path: str, task_id: str, max_layouts: int = 5, dest: str = "",
             R1.hand_module().write_runner_cfg(str(d))
         else:
             raise FileNotFoundError(f"{RUN_SRC / f}: set R1_EVAL_CODE to an evaluate_sim_bmk with the R1 Pro runner")
+    # the judge hook files the episode depends on (12-16: gripper centre offset, contact reading), the video tool
+    for f in ("bmk/adapters/geniesim_hook.py", "bmk/adapters/geniesim_signals.py", "tools/r1pro/make_video.py"):
+        if (RUN_SRC / f).exists():
+            (root / "repo" / f).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(RUN_SRC / f, root / "repo" / f)
+    # every recorded successful reference run
+    for e in entries:
+        for i, r in enumerate(x for x in rep["layouts"][e["layout"]]["runs"] if x.get("success")):
+            v = Path(str(r.get("run_dir") or "")) / "demo.mp4"
+            if v.exists():
+                (root / "ref" / "videos").mkdir(parents=True, exist_ok=True)
+                shutil.copy2(v, root / "ref" / "videos" / f"{e['layout']}_demo{i + 1}.mp4")
     (pdir / "manifest.json").write_text(json.dumps(entries, indent=1, ensure_ascii=False))
     REPO = Path(__file__).resolve().parents[1]                 # this plugin repo
     import bmkgen
@@ -115,7 +163,11 @@ def build(project_path: str, task_id: str, max_layouts: int = 5, dest: str = "",
             "runner": "evaluate_sim_bmk tools/r1pro/run_episode.py --scene /geniesim_assets/<scene_usd> (branch r1pro-runner; copy in repo/)",
             "generator": {"repo": "create_bmk", "commit": _code_version(CORE),
                           "plugin": {"repo": "bmk-robot-galaxea-r1pro", "commit": _code_version(REPO)}},
-            "requires": sorted(clo.outside)}
+            "requires": sorted(_with_folders(clo.outside))}
+    dirty = [n for n, d in (("create_bmk", CORE), ("bmk-robot-galaxea-r1pro", REPO), ("evaluate_sim_bmk", RUN_SRC))
+             if subprocess.run(["git", "-C", str(d), "status", "--porcelain", "-uno"], capture_output=True, text=True).stdout.strip()]
+    if dirty:
+        info["generator"]["uncommitted"] = dirty        # the commits above are not the whole code this was built with
     (root / "BMK_PACKAGE.json").write_text(json.dumps(info, indent=1, ensure_ascii=False))
     (root / "README.md").write_text(readme(info, entries))
     files = sorted(f for f in root.rglob("*") if f.is_file() and f.name != "SHA256SUMS")
@@ -133,14 +185,23 @@ def readme(info: dict, entries: list) -> str:
     rows = "\n".join(f"| {e['layout']} | {e['task']} | {e['ref']['duration_s']} | {e['ref']['successes']}/{e['ref']['tries']} |"
                      for e in entries)
     nulls = "、".join(f"{k}：{'判失败' if v['ok'] else '未判失败'}（{v.get('end_reason')}）" for k, v in info["null_policies"].items())
+    wuji = info["end_effector"] != "gripper"
+    ee_zh = "Wuji 灵巧手" if wuji else "自带平行夹爪"
+    robot = ("星海图 Galaxea R1 Pro（全向底盘，虚拟关节）+ " + (
+        "Wuji Hand 2.2 右手（20 自由度），模型 `robot/galaxea_r1pro/r1pro_wuji.usda`（OmniGibson 资产 MIT + wuji-description MIT；增益取自 OmniGibson / wuji-sim）。"
+        if wuji else f"自带{'左右两个' if info['hand_cfg'].endswith('_both.json') else '右手'}平行夹爪，模型 `robot/galaxea_r1pro/r1pro_gripper.usda`（OmniGibson 资产 MIT）。"))
+    liquid = any((e["bindings"].get("geo") or {}).get("fluid") for e in entries if isinstance(e["bindings"].get("geo"), dict))
+    both = info["hand_cfg"].endswith("_both.json")
     task = entries[0].get("instruction_zh") or entries[0]["instruction"]
-    return f"""# {info['project']}（星海图 R1 Pro + Wuji 灵巧手评测包）
+    return f"""# {info['project']}（星海图 R1 Pro + {ee_zh}评测包）
 
-- 机器人：星海图 Galaxea R1 Pro（全向底盘，虚拟关节）+ Wuji Hand 2.2 右手（20 自由度），模型 `robot/galaxea_r1pro/r1pro_wuji.usda`（OmniGibson 资产 MIT + wuji-description MIT；增益取自 OmniGibson / wuji-sim）。
+- 机器人：{robot}
 - 任务：{task}
 - 模板：{info['template']}；layout：{', '.join(info['layouts'])}（参考解全部成功；该任务全部 layout 中参考解成功 {info['ref_success_all_layouts']}）。
 - 空策略：{nulls}。判定卡 validate {info['card_validate']}，compile {info['card_compile']}；t_max {info['t_max_s']} s（参考解最长 {info['oracle_max_s']} s）。
 - 生成代码：generative-sim-bmk 分支 `galax-dex`，{info['generator']['commit']}；回放程序：evaluate_sim_bmk 分支 `r1pro-runner`（`repo/` 里有拷贝）。
+{f"- **双手任务**：运行时必须用 `--hand-cfg {info['hand_cfg']}`。用单手配置的话判定器看不到左夹爪，所有策略都会判失败。" if both else ""}
+{"- 有液体：运行器自动切到 GPU 动力学、240 Hz、求解器迭代上限 20；步长或迭代数不对，液体会穿过容器底漏掉。`repo/` 里的判定文件要一起覆盖。" if liquid else ""}
 
 | layout | 任务名 | 参考解用时 (s) | 参考解成功 / 次数 |
 |---|---|---|---|
@@ -148,12 +209,12 @@ def readme(info: dict, entries: list) -> str:
 
 ## 安装
 - `genie_sim_assets/` 下的文件拷到评测机的资产根目录（容器里是 `/geniesim_assets`）；场景底图、物体基础资产和机器人目录 `robot/galaxea_r1pro/`（`BMK_PACKAGE.json` 的 `requires`）评测机上要已有。
-- `repo/` 拷到 evaluate_sim_bmk 仓库根目录下（`configs/bmkgen/...`、`tools/r1pro/run_episode.py`、`bmk/adapters/isaac_r1pro.py`、`configs/r1pro_hand.json`）。
+- `repo/` 拷到 evaluate_sim_bmk 仓库根目录下（`configs/bmkgen/...`、`tools/r1pro/run_episode.py`、`bmk/adapters/isaac_r1pro.py`、`{info["hand_cfg"]}`，以及 `bmk/adapters/` 里的判定文件）。
 
 ## 运行
 - 单个 layout（自己的策略服务在 `<host:port>`，接口 r1pro-bmk/0.1，见 run_episode.py 文件头）：
-  `BMK_SPEC=<spec> BMK_CONTRACT=<contract> BMK_BINDINGS='<bindings json>' python3 tools/r1pro/run_episode.py --task <task> --scene /geniesim_assets/<scene_usd> --policy <host:port> --max-s <t_max_steps / control_hz>`
-- 参考解：generative-sim-bmk `tools/r1pro_episode.sh <manifest_r1pro.json> <task> <out_dir> <port> oracle <gpu>`，计划文件在 `ref/plans/`。
+  `BMK_SPEC=<spec> BMK_CONTRACT=<contract> BMK_BINDINGS='<bindings json>' python3 tools/r1pro/run_episode.py --task <task> --scene /geniesim_assets/<scene_usd> --hand-cfg {info["hand_cfg"]} --policy <host:port> --max-s <t_max_steps / control_hz>`
+- 参考解：generative-sim-bmk `tools/r1pro_episode.sh <manifest_r1pro.json> <task> <out_dir> <port> oracle <gpu>`，计划文件在 `ref/plans/`；录像在 `ref/videos/`（有的话）。
 """
 
 
