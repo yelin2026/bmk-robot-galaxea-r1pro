@@ -23,14 +23,15 @@ bmk_robot_galaxea_r1pro/     the plugin package (create_bmk imports it as bmk_ro
   curobo_env.py, curobo_planner.py   cuRobo world (task USD) + R1 Pro/Wuji robot, MotionGen process for the oracle
   curobo_s5_env.py, s5_curobo.py     s5 pre-plan filter (layout.curobo_prefilter) in the cuRobo venv
   data/r1pro_curobo_spheres.json     collision spheres of the R1 Pro links (tools/curobo_spheres.py)
-  (curobo_env / curobo_planner / curobo_s5_env + data are also copied into bmk-robot-agibot-g2: change both)
   data/r1pro.json            robot config (joints, torso search, collision spheres, Wuji mount / TCP)
 tools/
   download_assets.sh         fetch R1 Pro + Wuji models into <assets_root>/robot/galaxea_r1pro/
   build_r1pro_wuji.py        build robot/galaxea_r1pro/r1pro_wuji.usda, or with --ee gripper r1pro_gripper.usda
   hand_load_test.py          Isaac load check of the combined USD
   hand_subtests.py           Wuji grasp sub-tests (hold / carry / slip per object, grasp type)
-  r1pro_episode.sh           one episode on a sim host (oracle server + evaluate_sim_bmk runner)
+  r1pro_episode.sh           one episode on a sim host (oracle server + evaluate_sim_bmk runner), used by r1_accept.py
+  replay_reference.sh        replay one layout's reference solution in the evaluation container (installed package)
+  replay_hotelbench.sh       replay every layout of the HotelBench-R1Pro tasks (or of given manifests), summary table
   curobo_offline.py, curobo_spheres.py   cuRobo sub-test of the oracle on a manifest / sphere export
   r1_accept.py               acceptance (s7-s9 equivalent): reference solution + null policies on the sim hosts
 projects/                    project templates (our store sandbox BMKs: GRS-1/2/3, PLC-1/2/3, NAV, NAV-avoid)
@@ -41,15 +42,28 @@ tests/test_galaxea_r1pro_plugin.py         plugin loads, preset / hooks / TCP sa
 
 ## 1. Install into create_bmk
 
-create_bmk loads plugins from `robots/<repo>/bmk_robot_*/` (git submodules) or from `BMKGEN_ROBOT_PLUGINS`.
+create_bmk (generative-sim-bmk) loads plugins from `robots/<dir>/bmk_robot_*/` or from `BMKGEN_ROBOT_PLUGINS`.
+From the source packages:
 
 ```bash
-cd create_bmk
-git submodule update --init robots/galaxea_r1pro      # already listed in .gitmodules
-# or, a checkout elsewhere:
-export BMKGEN_ROBOT_PLUGINS=/path/to/bmk-robot-galaxea-r1pro
-.venv/bin/python -m pytest -q robots/galaxea_r1pro/tests
+tar -xzf generative_sim_bmk_src_<date>.tar.gz                    # -> generative-sim-bmk/
+mkdir -p generative-sim-bmk/robots/galaxea_r1pro
+tar -xzf bmk_robot_galaxea_r1pro_src_<date>.tar.gz -C generative-sim-bmk/robots/galaxea_r1pro --strip-components=1
+# or, a copy elsewhere:  export BMKGEN_ROBOT_PLUGINS=/path/to/bmk-robot-galaxea-r1pro
+cd generative-sim-bmk && python3 -m pytest -q -p no:cacheprovider robots/galaxea_r1pro/tests
 ```
+
+### Replay the reference solutions of an installed package (e.g. HotelBench-R1Pro)
+
+Inside the evaluation container of evaluate_sim_bmk (`tools/docker/bmk_docker.sh`), with this repo mounted:
+
+```bash
+CODE=<evaluate_sim_bmk checkout> bash robots/galaxea_r1pro/tools/replay_hotelbench.sh <out_root>
+CODE=... bash robots/galaxea_r1pro/tools/replay_reference.sh <manifest.json> <task> <out_dir> [port] [gpu]
+```
+
+Each run writes `<out_dir>/result.json` (`success`, `sim_s`, `end_reason`), `sim.log`, `oracle.log` and the video.
+The reference solution uses IK + interpolation by default (`ORACLE_CUROBO=0`); the evaluation image has no cuRobo.
 
 ## 2. Robot assets: download and build
 
@@ -135,7 +149,7 @@ SIM=... EVAL_CODE=... BMKGEN_CODE=... MAP_FROM=... tools/r1pro_episode.sh <out>/
 
 ## Notes
 
-- Right arm only; left arm parked. Base on virtual joints (no wheel physics): TCP tracking 0.3 cm in Isaac.
+- Right arm by default, left arm parked; the pour, tool-sweep and two-hand plans also drive the left arm (r1pro_left.py). Base on virtual joints (no wheel physics): TCP tracking 0.3 cm in Isaac.
 - The Wuji hand is driven per grasp type (power / pinch) with whole-hand joint targets; the judge hook reads
   `r_index_finger_mcp_flex` as the gripper state (docs/R1PRO.md).
 - Keep `layout.per_task` above `min_layouts`: not every layout passes the reference solution (our GRS-3 needed 22).

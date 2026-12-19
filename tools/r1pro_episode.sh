@@ -3,7 +3,7 @@
 #   r1pro_episode.sh <manifest_r1pro.json> <task> <out_dir> <port> [policy] [gpu]
 # Starts bmk_robot_galaxea_r1pro/oracle_server.py (policy oracle | stand_still | declare_done | flail) on <port>, then
 # evaluate_sim_bmk tools/r1pro/run_episode.py --scene <task USD> --truth --policy localhost:<port>, judged online with
-# the manifest's card / bindings / contract. MAP_FROM / MAP_TO rewrite the manifest's host paths (tools/g1_episode.sh).
+# the manifest's card / bindings / contract. MAP_FROM / MAP_TO rewrite the manifest's host paths (tools/episode_args.py).
 # env: SIM, EVAL_CODE, BMKGEN_CODE, MAP_FROM, MAP_TO, MAX_S (default: manifest t_max), VIDEO (default 1)
 # VIDEO=1 records the third-person view and the robot's head camera (VIDEO_SIZE, default 1280x960; VIDEO_FPS, default 15)
 # and joins them side by side, unscaled, into <out_dir>/episode.mp4 (12-16, asked by the user)
@@ -14,7 +14,7 @@ PLUGIN_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)        # this plugi
 EVAL_CODE=${EVAL_CODE:?}; BMKGEN_CODE=${BMKGEN_CODE:?}
 MAP_FROM=${MAP_FROM:?assets root of the manifest paths}; MAP_TO=${MAP_TO:-$SIM/genie_sim_assets}
 mkdir -p "$W"
-read -r SCENE SPEC CONTRACT PLAN TMAX STANCE < <(/usr/bin/python3.12 "$BMKGEN_CODE/tools/g1_episode_args.py" "$MAN" "$TASK" "$W/bindings.json" "$MAP_FROM" "$MAP_TO")
+read -r SCENE SPEC CONTRACT PLAN TMAX STANCE < <(/usr/bin/python3.12 "$BMKGEN_CODE/tools/episode_args.py" "$MAN" "$TASK" "$W/bindings.json" "$MAP_FROM" "$MAP_TO")
 [ -n "${STANCE:-}" ] || { echo "manifest lookup failed for $TASK" > "$W/preflight_failed"; exit 3; }
 MAX_S=${MAX_S:-$TMAX}
 # end effector config of the runner (manifest hand_cfg: configs/r1pro_gripper.json | configs/r1pro_hand.json; older

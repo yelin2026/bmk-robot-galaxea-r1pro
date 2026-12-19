@@ -7,6 +7,11 @@
 set -eu
 ROOT=${1:?usage: download_assets.sh <assets_root>}
 D="$ROOT/robot/galaxea_r1pro"
+# A benchmark delivered with its own robot model (e.g. HotelBench-R1Pro assets/robot/galaxea_r1pro) must not be replaced:
+# its reference solutions were accepted with that model. FORCE=1 replaces r1pro/ anyway.
+if [ -e "$D/r1pro" ] && [ "${FORCE:-0}" != 1 ]; then
+  echo "$D/r1pro exists (robot model delivered with the benchmark?): nothing downloaded. FORCE=1 to replace it."; exit 1
+fi
 TMP=$(mktemp -d)
 mkdir -p "$D"
 python3 -c "

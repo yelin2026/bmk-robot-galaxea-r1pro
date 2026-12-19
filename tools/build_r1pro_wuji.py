@@ -378,7 +378,14 @@ def main():
     ap.add_argument("--copy_to", nargs="*", default=[], help="other galaxea_r1pro dirs to copy the usda into")
     ap.add_argument("--ee", choices=["wuji", "gripper"], default="wuji",
                     help="wuji: r1pro_wuji.usda (Wuji Hand 2.2); gripper: r1pro_gripper.usda (the R1 Pro's own gripper)")
+    ap.add_argument("--force", action="store_true",
+                    help="overwrite an existing robot USD (default: refuse; the delivered benchmark ships its own, tested one)")
     a = ap.parse_args()
+    name = OUT_GRIPPER if a.ee == "gripper" else OUT_NAME
+    tgt = os.path.join(a.root, name if a.level >= 9 else name.replace(".usda", f"_L{a.level}.usda"))
+    if os.path.exists(tgt) and not a.force:
+        raise SystemExit(f"{tgt} exists: it may be the robot model delivered with a benchmark (the one its reference "
+                         f"solutions were accepted with). Not overwritten; pass --force to rebuild it anyway.")
     out = build(a.root, a.level, a.ee)
     for d in a.copy_to:
         shutil.copy2(out, os.path.join(d, os.path.basename(out)))
